@@ -1,5 +1,13 @@
 #![cfg_attr(test, allow(clippy::items_after_test_module))]
 
+#[path = "input_dropped_files.rs"]
+mod dropped_files;
+use dropped_files::{dropped_image_files, format_dropped_path};
+
+#[path = "input_submission_limits.rs"]
+mod submission_limits;
+use submission_limits::{input_exceeds_submit_limit, merge_turn_reminders};
+
 mod terminal_reports;
 mod word_boundaries;
 
@@ -57,15 +65,6 @@ fn mission_turn_reminder(session_id: &str) -> Option<String> {
         .flatten()
 }
 
-fn merge_turn_reminders(a: Option<String>, b: Option<String>) -> Option<String> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(format!("{}\n\n{}", a, b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
 pub(super) fn extract_input_shell_command(input: &str) -> Option<&str> {
     input.trim().strip_prefix('!').map(str::trim)
 }
@@ -79,18 +78,6 @@ pub(super) struct PreparedInput {
 // Roughly 500k English words at ~6 bytes/word including spaces. This is still
 // low enough to avoid multi-megabyte submit-path hangs while allowing very large logs.
 pub(super) const MAX_SUBMITTED_TEXT_BYTES: usize = 3 * 1024 * 1024;
-
-fn oversized_message_notice(size: usize) -> String {
-    format!(
-        "Message is too large to send ({} bytes). Save it as a file or attach it instead. Your input was preserved.",
-        crate::util::format_number(size)
-    )
-}
-
-fn input_exceeds_submit_limit(input: &str) -> Option<String> {
-    let size = input.len();
-    (size > MAX_SUBMITTED_TEXT_BYTES).then(|| oversized_message_notice(size))
-}
 
 pub(super) fn paste_from_clipboard(app: &mut App) {
     app.set_status_notice("Reading clipboard...");
@@ -382,27 +369,6 @@ pub(super) fn handle_paste(app: &mut App, text: String) {
     } else {
         handle_text_paste(app, text);
     }
-}
-
-fn format_dropped_path(path: &std::path::Path, quote_for_batch: bool) -> String {
-    let value = path.to_string_lossy();
-    if quote_for_batch
-        && value
-            .chars()
-            .any(|ch| ch.is_whitespace() || matches!(ch, '\\' | '\'' | '"'))
-    {
-        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
-    } else {
-        value.into_owned()
-    }
-}
-
-fn dropped_image_files(text: &str) -> Option<Vec<(String, Vec<u8>)>> {
-    let paths = parse_dropped_paths(text)?;
-    paths
-        .into_iter()
-        .map(|path| load_dropped_image(&path))
-        .collect()
 }
 
 /// Terminal emulators normally send file drops as bracketed paste, but some send
@@ -2165,6 +2131,27 @@ pub(super) fn delete_input_word_back(app: &mut App) {
     app.sync_model_picker_preview_from_input();
 }
 
+pub(super) fn handle_ctrl_alt_word_navigation(
+    app: &mut App,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> bool {
+    if modifiers != (KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        return false;
+    }
+    match code {
+        KeyCode::Char('h') => {
+            app.cursor_pos = app.find_word_boundary_back();
+            true
+        }
+        KeyCode::Char('l') => {
+            app.cursor_pos = app.find_word_boundary_forward();
+            true
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn handle_alt_key(app: &mut App, code: KeyCode) -> bool {
     match code {
         // Alt/Option+Left/Right move by word, matching Alt+B / Alt+F.
@@ -2483,9 +2470,6 @@ pub(super) fn handle_pre_control_shortcuts(
     if app.open_resume_key_matches(code, modifiers) {
         app.record_keybinding_fast(super::shortcut_hints::LearnableAction::Resume);
         app.open_session_picker();
-        if let Some(picker) = app.session_picker_overlay.as_ref() {
-            picker.borrow_mut().activate_search();
-        }
         return true;
     }
     if let Some(direction) = app.model_switch_keys.direction_for(code, modifiers) {
@@ -2523,6 +2507,9 @@ pub(super) fn handle_pre_control_shortcuts(
         return true;
     }
     if app.handle_diff_pane_focus_key(code, modifiers) {
+        return true;
+    }
+    if handle_ctrl_alt_word_navigation(app, code, modifiers) {
         return true;
     }
     if modifiers.contains(KeyModifiers::ALT) && handle_alt_key(app, code) {
