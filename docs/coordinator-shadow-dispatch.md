@@ -43,3 +43,16 @@ Jcode. It emits only a start and a completion decision, preserves the child's
 exit status, and never executes a release step. The JSON lines measure the
 shadow decisions, not actual avoided coordinator calls. Compare them with
 runtime request records before claiming savings.
+
+## Pilot checkpoint (2026-12-07)
+
+Paused after a local Flatly Maven run of `OpenRouterCatalogCheckTest`: both
+tests passed in a 29.92-second run. The wrapper emitted `wait` then `summary`
+without invoking a model. A separate test confirmed `review` and preservation
+of a nonzero exit code. The optional free route was tested with a stub only.
+
+Resume from branch `feat/coordinator-shadow-dispatch` (wrapper at `f533bf011`).
+Attach one dev CI gate in shadow mode, then compare actual coordinator calls
+and tokens across comparable runs. Verify failed gates and stale revisions
+before any rollout. CI is not wired, token savings are not measured, and the
+existing release gates and reviewer retain authority.
