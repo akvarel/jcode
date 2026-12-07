@@ -41,3 +41,19 @@ class DispatcherTest(unittest.TestCase):
         self.assertEqual(dispatcher.dispatch(event, True)['fallback'], 'deterministic_summary')
         self.assertEqual(dispatcher.dispatch({'state': 'failed'}, True)['action'], 'review')
         self.assertEqual(run.call_count, 2)
+
+    def test_gate_wrapper_preserves_failure_and_keeps_log_out_of_events(self):
+        script = Path(dispatcher.__file__).with_name('coordinator_shadow_gate.py')
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+            for code, action in [(0, 'summary'), (7, 'review')]:
+                log = Path(tmp) / str(code)
+                process = subprocess.run([sys.executable, str(script), '--log', str(log), '--',
+                                          sys.executable, '-c', f'print("gate details"); exit({code})'],
+                                         capture_output=True, text=True)
+                start, finish = map(json.loads, process.stdout.splitlines())
+                self.assertEqual(code, process.returncode)
+                self.assertEqual('wait', start['action'])
+                self.assertEqual(action, finish['action'])
+                self.assertFalse(start['model_called'] or finish['model_called'])
+                self.assertNotIn('gate details', process.stdout)
+                self.assertIn('gate details', log.read_text())

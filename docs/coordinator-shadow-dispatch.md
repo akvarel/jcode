@@ -27,3 +27,19 @@ counts when available. Model text is advisory and must not drive automation.
 Run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p
  test_coordinator_dispatch.py` as one line to replay the release incidents
 and test the optional subprocess contract without making a model call.
+
+## Attach to a local dev gate
+
+Prefix the existing validation command with the shadow runner. Use a fresh
+log file for each run. For example, from a Flatly backend checkout:
+
+```sh
+python3 /path/to/jcode/scripts/coordinator_shadow_gate.py \
+  --log /tmp/flatly-shadow-unique.log -- mvn -B verify -DSCHEMA_GENERATE=NONE
+```
+
+This wrapper blocks until the child command exits without polling or invoking
+Jcode. It emits only a start and a completion decision, preserves the child's
+exit status, and never executes a release step. The JSON lines measure the
+shadow decisions, not actual avoided coordinator calls. Compare them with
+runtime request records before claiming savings.
