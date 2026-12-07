@@ -1,0 +1,29 @@
+# Coordinator dispatch pilot
+
+Run `python3 scripts/coordinator_dispatch.py /tmp/event.json` from the repository.
+An event is a JSON object, for example:
+
+```json
+{"state":"passed","gate":"passed","operation":"summary"}
+```
+
+Run the dispatcher once from the workflow's completion handler. A `running`
+event returns `wait` without calling a model. The dispatcher itself does not
+poll, wait on a process, change configuration, or deploy anything.
+
+The default shadow mode emits a JSON decision to stdout. Only `operation:
+summary` with a passed process and a `passed` or `not_applicable` gate can
+return `summary`. A failed gate, change or missing half of a revision pair,
+missing gate status, or any other operation returns `review`. The caller
+hands those cases to the existing coordinator. There is no auto-escalation
+call and model text can never authorize a release.
+
+Pass `--summarize` to opt in to one Jcode call to the OpenRouter free route.
+Only the process and gate enums enter the prompt. No logs, credentials or
+revision data are passed. Provider failure, timeout or malformed JSON uses a
+fixed summary instead. Stdout includes the route, reason and reported token
+counts when available. Model text is advisory and must not drive automation.
+
+Run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p
+ test_coordinator_dispatch.py` as one line to replay the release incidents
+and test the optional subprocess contract without making a model call.
