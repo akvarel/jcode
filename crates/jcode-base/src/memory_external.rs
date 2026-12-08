@@ -24,7 +24,7 @@ use crate::memory::{MemoryCategory, MemoryEntry};
 
 /// Default vault root when `memory_vault_root` is not configured — user's home.
 fn default_vault_root() -> String {
-    dirs::home_dir()
+    jcode_env::home_dir()
         .map(|h| h.join("vault").to_string_lossy().to_string())
         .unwrap_or_else(|| "/sharedssd/vault".to_string())
 }

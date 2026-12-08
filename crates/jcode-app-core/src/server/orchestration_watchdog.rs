@@ -50,7 +50,7 @@ pub(super) fn spawn(server: &Server) {
     let watchdog_swarm_coordinators = Arc::clone(&server.swarm_state.coordinators);
     let watchdog_swarm_members = Arc::clone(&server.swarm_state.members);
     tokio::spawn(async move {
-        let interval_secs = match std::env::var("JCODE_ORCHESTRATION_WATCHDOG_INTERVAL_SECS") {
+        let interval_secs = match jcode_env::var("JCODE_ORCHESTRATION_WATCHDOG_INTERVAL_SECS") {
             Ok(value) => match value.parse::<u64>() {
                 Ok(value) if value > 0 => value,
                 Ok(_) | Err(_) => {

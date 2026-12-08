@@ -205,7 +205,7 @@ pub(crate) fn deny_session_team_memory_writes(session_id: &str) {
 }
 
 pub(crate) fn session_may_write_team_memory(session_id: &str) -> bool {
-    if std::env::var_os("JCODE_SPAWN_COORDINATOR_SESSION_ID").is_some() {
+    if jcode_env::var_os("JCODE_SPAWN_COORDINATOR_SESSION_ID").is_some() {
         return false;
     }
     session_tool_policy(session_id)
