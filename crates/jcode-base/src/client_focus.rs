@@ -68,9 +68,9 @@ pub fn last_focused_session_modified() -> Option<std::time::SystemTime> {
     match modified() {
         Ok(time) => Some(time),
         Err(error) => {
-            if !error
+            if error
                 .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                .is_none_or(|error| error.kind() != std::io::ErrorKind::NotFound)
             {
                 crate::logging::debug(&format!("Cannot stat focused session marker: {error:#}"));
             }
