@@ -514,7 +514,7 @@ mod tests {
             .build()
             .expect("test runtime");
         let original_cwd = std::env::current_dir().expect("current cwd");
-        let previous_home = std::env::var_os("JCODE_HOME");
+        let previous_home = jcode_env::var_os("JCODE_HOME");
         let home = tempfile::tempdir().expect("home tempdir");
         let first_project = tempfile::tempdir().expect("first project tempdir");
         let second_project = tempfile::tempdir().expect("second project tempdir");

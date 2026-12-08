@@ -1,5 +1,5 @@
 pub(super) fn nonempty_env(name: &str) -> Option<String> {
-    match std::env::var(name) {
+    match jcode_env::var(name) {
         Ok(value) if !value.trim().is_empty() => Some(value),
         Ok(_) | Err(_) => None,
     }

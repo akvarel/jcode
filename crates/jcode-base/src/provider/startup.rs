@@ -79,8 +79,8 @@ impl MultiProvider {
         let initial_provider = Self::initial_provider_from_env();
         let mut default_named_provider_profile: Option<String> = None;
         if initial_provider.is_none()
-            && std::env::var_os("JCODE_PROVIDER_PROFILE_ACTIVE").is_none()
-            && std::env::var_os("JCODE_NAMED_PROVIDER_PROFILE").is_none()
+            && jcode_env::var_os("JCODE_PROVIDER_PROFILE_ACTIVE").is_none()
+            && jcode_env::var_os("JCODE_NAMED_PROVIDER_PROFILE").is_none()
             && let Some(pref) = provider_state.default_provider_key()
         {
             if let Some(profile) =
@@ -120,7 +120,7 @@ impl MultiProvider {
         let creds_ms = creds_start.elapsed().as_millis();
         let runtimes_start = std::time::Instant::now();
 
-        if std::env::var_os("JCODE_USE_CLAUDE_CLI").is_some() {
+        if jcode_env::var_os("JCODE_USE_CLAUDE_CLI").is_some() {
             crate::logging::warn(
                 "JCODE_USE_CLAUDE_CLI has been removed and is ignored. Claude uses the direct Anthropic transport.",
             );
@@ -129,7 +129,7 @@ impl MultiProvider {
         let anthropic = if has_claude_creds {
             let provider =
                 external::instantiate_expected_external_provider(external::ANTHROPIC_RUNTIME);
-            let active_profile_is_anthropic = match std::env::var("JCODE_NAMED_PROVIDER_PROFILE") {
+            let active_profile_is_anthropic = match jcode_env::var("JCODE_NAMED_PROVIDER_PROFILE") {
                 Ok(name) => cfg.providers.get(&name).is_some_and(|profile| {
                     matches!(
                         profile.provider_type,
@@ -195,7 +195,7 @@ impl MultiProvider {
             None
         };
 
-        let named_provider_profile = match std::env::var("JCODE_NAMED_PROVIDER_PROFILE") {
+        let named_provider_profile = match jcode_env::var("JCODE_NAMED_PROVIDER_PROFILE") {
             Ok(name) => Some(name),
             Err(_) => default_named_provider_profile.clone(),
         };
@@ -232,7 +232,7 @@ impl MultiProvider {
         };
 
         let copilot_premium_zero = matches!(
-            std::env::var("JCODE_COPILOT_PREMIUM").ok().as_deref(),
+            jcode_env::var("JCODE_COPILOT_PREMIUM").ok().as_deref(),
             Some("0")
         );
         let availability = ProviderAvailability {
