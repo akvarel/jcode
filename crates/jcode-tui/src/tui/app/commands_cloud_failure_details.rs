@@ -4,15 +4,14 @@ pub(super) fn cloud_failure_details(stderr: &str) -> String {
         .lines()
         .filter(|line| {
             let line = line.trim();
-            !line.starts_with("[cloud ")
-                && !line.starts_with(
-                    "** WARNING: connection is not using a post-quantum key exchange algorithm.",
-                )
-                && !line.starts_with(
-                    "** This session may be vulnerable to \"store now, decrypt later\" attacks.",
-                )
-                && !(line.starts_with("** The server may need to be upgraded.")
-                    && line.contains("openssh.com/pq.html"))
+            let is_banner = line.starts_with("[cloud ");
+            let is_ssh_warning = line.starts_with(
+                "** WARNING: connection is not using a post-quantum key exchange algorithm.",
+            ) || line.starts_with(
+                "** This session may be vulnerable to \"store now, decrypt later\" attacks.",
+            ) || (line.starts_with("** The server may need to be upgraded.")
+                && line.contains("openssh.com/pq.html"));
+            !(is_banner || is_ssh_warning)
         })
         .collect::<Vec<_>>()
         .join("\n")
