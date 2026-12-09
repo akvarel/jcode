@@ -467,6 +467,9 @@ async fn communicate_spawn_with_seeded_lane_and_summary_work_end_to_end() {
         "spawned session id should not be empty"
     );
 
+    assert!(spawn_output.output.contains(&format!(
+        "Coordinator plan reference: {watcher_session}/lane:"
+    )));
     let seeded = crate::todo::load_todos(&spawned_session)
         .expect("worker todo list must exist when spawn returns");
     assert!(!seeded.is_empty());
@@ -516,6 +519,28 @@ async fn communicate_spawn_with_seeded_lane_and_summary_work_end_to_end() {
         "unexpected summary output: {}",
         summary_output.output
     );
+
+    let before = crate::todo::load_todos(&watcher_session).unwrap();
+    let standalone = tool
+        .execute(
+            json!({
+                "action": "spawn", "label": "standalone worker", "spawn_mode":"headless",
+                "standalone": true, "prompt": "Report ready without a plan."
+            }),
+            ctx.clone(),
+        )
+        .await
+        .expect("standalone spawn should succeed");
+    let standalone_session = standalone
+        .output
+        .strip_prefix("Spawned standalone agent: ")
+        .unwrap();
+    assert!(
+        crate::todo::load_todos(standalone_session)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(crate::todo::load_todos(&watcher_session).unwrap(), before);
 
     server_task.abort();
 }

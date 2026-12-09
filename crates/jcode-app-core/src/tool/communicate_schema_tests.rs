@@ -448,6 +448,7 @@ fn schema_advertises_a_lean_lane_first_action_set() {
         "channel",
         "label",
         "phase",
+        "standalone",
         "prompt",
         "session_ids",
         "delivery",

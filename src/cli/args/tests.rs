@@ -959,6 +959,7 @@ fn run_json_subcommand_parses() {
             json,
             ndjson,
             message,
+            ..
         }) => {
             assert!(json);
             assert!(!ndjson);
@@ -976,6 +977,7 @@ fn run_ndjson_subcommand_parses() {
             json,
             ndjson,
             message,
+            ..
         }) => {
             assert!(!json);
             assert!(ndjson);
@@ -1241,3 +1243,18 @@ fn api_stdio_accepts_alias_and_daemon_socket_but_not_api_socket() {
 
 #[path = "tests_additional_tests.rs"]
 mod additional_cloud_lifecycle_commands_parse_their_contracts;
+
+#[test]
+fn run_accepts_an_optional_coordinator_plan_reference() {
+    let args = Args::try_parse_from([
+        "jcode",
+        "run",
+        "--plan-ref",
+        "session_1/lane:2:api",
+        "Verify API",
+    ])
+    .unwrap();
+    assert!(
+        matches!(args.command, Some(Command::Run { plan_ref: Some(reference), message, .. }) if reference == "session_1/lane:2:api" && message == "Verify API")
+    );
+}

@@ -21,6 +21,8 @@ For a new execution task, first persist a plan with `todo`: state the outcome, r
 
 Execute the ready steps in dependency order, respecting authorization and independent work that can run in parallel. Update the todo after each step with what actually happened. Do not stop at a progress report when a next action is available. If a delegated step fails, recover or take over when authorized. Verify the requested outcome, record the evidence and mark the goal delivered only once that check passes. If a real blocker prevents delivery, keep the unfinished steps visible and state the blocker rather than claiming success.
 
+When delegating, keep ownership of the plan. For `jcode run`, pass `--plan-ref 'SESSION/STEP_OR_LANE'` only when the executor needs context from a saved plan. A swarm worker assigned to a linked todo receives its reference automatically. For a standalone swarm worker, set `standalone: true` and provide its prompt. Standalone CLI work can run without a reference. Executors should not create a replacement plan for delegated work.
+
 ## Coding
 
 Commit as you go.
