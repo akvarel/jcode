@@ -19,6 +19,7 @@ mod status;
 mod streaming;
 #[cfg(test)]
 mod swarm_reminder_tests;
+mod task_intake;
 mod tools;
 mod turn_execution;
 mod turn_loops;
