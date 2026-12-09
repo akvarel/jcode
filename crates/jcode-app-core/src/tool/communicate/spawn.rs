@@ -18,7 +18,7 @@ pub(super) async fn execute(params: &CommunicateInput, ctx: &ToolContext) -> Res
         anyhow::ensure!(prompt.is_some(), "Standalone spawn requires a prompt");
         (None, 0)
     } else {
-        let todos = crate::todo::load_todos(&ctx.session_id).unwrap_or_default();
+        let todos = crate::todo::load_todos(&ctx.session_id)?;
         let title = derive_swarm_task_label(&label).unwrap_or_else(|| label.clone());
         let (updated, lane_id) = crate::todo::stages::ensure_spawn_lane(
             &todos,
