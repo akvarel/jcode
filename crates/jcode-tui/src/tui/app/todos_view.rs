@@ -772,8 +772,6 @@ fn build_todos_view_markdown(
         ("completed", "Completed"),
         ("cancelled", "Cancelled"),
     ];
-    const MAX_VISIBLE_TODOS: usize = 8;
-    let mut visible = 0;
     for (status, heading) in sections {
         let items = sorted_todos_for_status(todos, status);
         if items.is_empty() {
@@ -781,21 +779,10 @@ fn build_todos_view_markdown(
         }
         markdown.push_str(&format!("\n## {}\n\n", heading));
         for todo in items {
-            if visible == MAX_VISIBLE_TODOS {
-                break;
-            }
             markdown.push_str(&format_todo_compact_markdown(todo));
-            visible += 1;
-        }
-        if visible == MAX_VISIBLE_TODOS {
-            break;
         }
     }
 
-    let hidden = total.saturating_sub(visible);
-    if hidden > 0 {
-        markdown.push_str(&format!("\n_… and {hidden} more._\n"));
-    }
     markdown.push_str("\nUse `/todos` for full details.\n");
 
     markdown
@@ -847,7 +834,7 @@ fn status_badge(status: &str, blocked: bool) -> &'static str {
         return "[blocked]";
     }
     match status {
-        "completed" => "[done]",
+        "completed" => "✓",
         "in_progress" => "[doing]",
         "cancelled" => "[x]",
         _ => "[todo]",

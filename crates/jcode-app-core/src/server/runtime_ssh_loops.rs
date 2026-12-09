@@ -20,6 +20,7 @@ struct Workflow {
 }
 
 const INTERRUPT_PAUSE_REARM_SECS: u64 = 5 * 60;
+const STALLED_PLAN_RETRY_SECS: u64 = 5 * 60;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +35,7 @@ struct LoopState {
     policy: todo::followup::FollowUpPolicy,
     turns: u64,
     last_notice: Option<String>,
+    plan_recovery_at: Option<u64>,
 }
 
 impl Default for LoopState {
@@ -49,6 +51,7 @@ impl Default for LoopState {
             policy: todo::followup::FollowUpPolicy::new(false),
             turns: 0,
             last_notice: None,
+            plan_recovery_at: None,
         }
     }
 }
@@ -151,6 +154,11 @@ pub(super) fn rearm_on_user_turn(session_id: &str) -> Result<bool> {
     }
     let mut state = read_state(&path)?;
     if !state.rearm_on_user_turn {
+        if state.poke_enabled {
+            state.policy.retry_stalled_plan();
+            state.plan_recovery_at = None;
+            crate::storage::write_json(&path, &state)?;
+        }
         return Ok(false);
     }
     state.user_prompt_since_pause = true;
@@ -460,6 +468,46 @@ fn snapshot(session_id: &str) -> Result<todo::followup::TodoSnapshot> {
     ))
 }
 
+pub(super) fn idle_plan_followup(session_id: &str) -> Result<todo::followup::Decision> {
+    initialize_remote_session(session_id, crate::config::config().features.auto_poke)?;
+    let _lock = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let path = state_path(session_id)?;
+    let mut state = read_state(&path)?;
+    if !state.poke_enabled
+        || state.rearm_on_user_turn
+        || state
+            .workflow
+            .as_ref()
+            .is_some_and(|workflow| !workflow.active || workflow.plan_only)
+    {
+        return Ok(Default::default());
+    }
+    let mut snapshot = snapshot(session_id)?;
+    set_running_workers(session_id, &mut snapshot);
+    let decision = decide_idle_plan(&mut state, &snapshot, now_unix_secs());
+    if let Some(notice) = decision
+        .follow_up
+        .as_ref()
+        .map(|f| &f.notice)
+        .or(decision.notice.as_ref())
+    {
+        state.turns += u64::from(decision.follow_up.is_some());
+        state.last_notice = Some(notice.clone());
+        crate::storage::write_json(&path, &state)?;
+    }
+    Ok(decision)
+}
+
+fn set_running_workers(session_id: &str, snapshot: &mut todo::followup::TodoSnapshot) {
+    snapshot.running_workers = snapshot
+        .todos
+        .iter()
+        .filter_map(|todo| todo.assigned_to.as_ref())
+        .filter(|id| id.as_str() != session_id && crate::turn_cancel_registry::has_active_turn(id))
+        .cloned()
+        .collect();
+}
+
 fn apply_effects(session_id: &str, effects: &todo::followup::TodoEffects) -> Result<()> {
     if effects.clear_gate_observations {
         todo::clear_gate_observations(session_id)?;
@@ -468,6 +516,33 @@ fn apply_effects(session_id: &str, effects: &todo::followup::TodoEffects) -> Res
         todo::take_long_session_review_if_due(session_id)?;
     }
     Ok(())
+}
+
+fn decide_idle_plan(
+    state: &mut LoopState,
+    snapshot: &todo::followup::TodoSnapshot,
+    now: u64,
+) -> todo::followup::Decision {
+    if state
+        .plan_recovery_at
+        .is_none_or(|deadline| now >= deadline)
+    {
+        state.policy.retry_stalled_plan();
+    }
+    let decision = state.policy.resume_idle_plan(snapshot);
+    remember_plan_recovery(state, &decision, now);
+    decision
+}
+
+fn remember_plan_recovery(state: &mut LoopState, decision: &todo::followup::Decision, now: u64) {
+    use todo::followup::FollowUpKind;
+    match decision.follow_up.as_ref().map(|followup| followup.kind) {
+        Some(FollowUpKind::DiagnoseStalledPlan) => {
+            state.plan_recovery_at = Some(now.saturating_add(STALLED_PLAN_RETRY_SECS));
+        }
+        Some(FollowUpKind::IncompleteTodos) => state.plan_recovery_at = None,
+        _ => {}
+    }
 }
 
 fn next_followup(
@@ -482,6 +557,7 @@ fn next_followup(
         return Default::default();
     }
     let decision = state.policy.decide_after_turn(snapshot, true);
+    remember_plan_recovery(state, &decision, now_unix_secs());
     state.turns += u64::from(decision.follow_up.is_some());
     state.last_notice = decision
         .follow_up
@@ -519,15 +595,7 @@ pub(super) async fn run_reserved_followups(
             return Ok(());
         }
         let mut snapshot = snapshot(&session_id)?;
-        snapshot.running_workers = snapshot
-            .todos
-            .iter()
-            .filter_map(|todo| todo.assigned_to.as_ref())
-            .filter(|id| {
-                id.as_str() != session_id && crate::turn_cancel_registry::has_active_turn(id)
-            })
-            .cloned()
-            .collect();
+        set_running_workers(&session_id, &mut snapshot);
         // The process-backed task list cannot see durable await_members waits.
         // Keep those verified by the snapshot, replacing only process facts.
         snapshot

@@ -1158,3 +1158,6 @@ mod startup_recovery;
 
 #[path = "mobile_local_tests.rs"]
 mod mobile_local;
+
+#[path = "idle_plan_watchdog_tests.rs"]
+mod idle_plan_watchdog_tests;

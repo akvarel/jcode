@@ -201,7 +201,10 @@ fn running_dependencies_pause_without_consuming_budget_or_reviews() {
             Some(FollowUpKind::IncompleteTodos)
         );
     }
-    assert_eq!(policy.decide(&state), Decision::default());
+    assert_eq!(
+        policy.decide(&state).notice,
+        Some(crate::unfinished_todo_notice(1))
+    );
     state.running_background_tasks = vec!["build".into()];
     state.long_session_review_due = true;
     for _ in 0..10 {
@@ -288,8 +291,10 @@ fn pokes_open_work_three_times_per_distinct_state() {
             Some(FollowUpKind::IncompleteTodos)
         );
     }
-    // Three attempts without progress exhaust the budget, without disabling it.
-    assert_eq!(policy.decide(&open), Decision::default());
+    // Exhaustion is reported once, but it does not disable auto-poke.
+    let stalled = policy.decide(&open);
+    assert!(stalled.follow_up.is_none());
+    assert_eq!(stalled.notice, Some(crate::unfinished_todo_notice(2)));
     assert_eq!(policy.decide(&open), Decision::default());
     assert!(policy.is_enabled());
     // Progress re-arms the poke.
@@ -314,7 +319,10 @@ fn incomplete_budget_resets_after_clear_and_explicit_cycle_reset() {
                 Some(FollowUpKind::IncompleteTodos)
             );
         }
-        assert_eq!(policy.decide(&open), Decision::default());
+        assert_eq!(
+            policy.decide(&open).notice,
+            Some(crate::unfinished_todo_notice(1))
+        );
         policy.decide(&clear);
     }
     for _ in 0..INCOMPLETE_TODO_MAX_ATTEMPTS {
@@ -323,7 +331,10 @@ fn incomplete_budget_resets_after_clear_and_explicit_cycle_reset() {
             Some(FollowUpKind::IncompleteTodos)
         );
     }
-    assert_eq!(policy.decide(&open), Decision::default());
+    assert_eq!(
+        policy.decide(&open).notice,
+        Some(crate::unfinished_todo_notice(1))
+    );
     policy.reset_cycle();
     assert_eq!(
         kind(&policy.decide(&open)),
@@ -944,4 +955,139 @@ fn documented_stop_exempts_its_todos_from_validation_nudges() {
         "{}",
         followup.message
     );
+}
+
+#[test]
+fn idle_plan_resumes_in_order_with_the_same_budget_as_active_turns() {
+    let mut snapshot = TodoSnapshot {
+        plan: TodoPlan {
+            user_intention: Some("Finish the assignment".into()),
+            ..Default::default()
+        },
+        todos: vec![
+            TodoItem {
+                id: "first".into(),
+                content: "Implement feature".into(),
+                status: "pending".into(),
+                ..Default::default()
+            },
+            TodoItem {
+                id: "second".into(),
+                content: "Verify result".into(),
+                status: "pending".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut policy = FollowUpPolicy::new(true);
+    snapshot.todos[0].waiting_on = vec!["build".into()];
+    snapshot.running_background_tasks = vec!["build".into()];
+    assert!(policy.resume_idle_plan(&snapshot).follow_up.is_none());
+    assert!(
+        policy
+            .decide_after_turn(&snapshot, true)
+            .follow_up
+            .is_none()
+    );
+    snapshot.running_background_tasks.clear();
+    let prompt = policy
+        .resume_idle_plan(&snapshot)
+        .follow_up
+        .unwrap()
+        .message;
+    assert!(prompt.contains("Implement feature"));
+    assert!(!prompt.contains("Verify result"));
+    for _ in 1..INCOMPLETE_TODO_MAX_ATTEMPTS {
+        assert!(
+            policy
+                .decide_after_turn(&snapshot, true)
+                .follow_up
+                .is_some()
+        );
+    }
+    let recovery = policy.resume_idle_plan(&snapshot).follow_up.unwrap();
+    assert_eq!(recovery.kind, FollowUpKind::DiagnoseStalledPlan);
+    assert!(
+        recovery
+            .message
+            .contains("execute its first verifiable action")
+    );
+    assert!(is_auto_poke_message(&recovery.message));
+    let persisted = serde_json::to_string(&policy).unwrap();
+    let mut policy: FollowUpPolicy = serde_json::from_str(&persisted).unwrap();
+    let stalled = policy.resume_idle_plan(&snapshot);
+    assert!(stalled.follow_up.is_none());
+    assert!(stalled.notice.is_some());
+    assert!(policy.resume_idle_plan(&snapshot).notice.is_none());
+    snapshot.todos[0].status = "completed".into();
+    assert!(
+        policy
+            .resume_idle_plan(&snapshot)
+            .follow_up
+            .unwrap()
+            .message
+            .contains("Verify result")
+    );
+    policy.disable();
+    assert!(policy.resume_idle_plan(&snapshot).follow_up.is_none());
+}
+
+#[test]
+fn intermediate_report_advances_saved_plan_until_verification_or_real_blocker() {
+    let mut snapshot = TodoSnapshot {
+        plan: TodoPlan {
+            user_intention: Some("Deliver feature".into()),
+            ..Default::default()
+        },
+        todos: vec![
+            TodoItem {
+                id: "prepare".into(),
+                content: "Prepare storage".into(),
+                status: "completed".into(),
+                ..Default::default()
+            },
+            TodoItem {
+                id: "implement".into(),
+                content: "Implement UI".into(),
+                status: "pending".into(),
+                ..Default::default()
+            },
+            TodoItem {
+                id: "verify".into(),
+                content: "Verify result".into(),
+                status: "pending".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut policy = FollowUpPolicy::new(true);
+    let next = policy.decide_after_turn(&snapshot, true).follow_up.unwrap();
+    assert!(next.message.contains("Implement UI"));
+    assert!(!next.message.contains("Verify result"));
+    snapshot.todos[1].status = "completed".into();
+    let next = policy.decide_after_turn(&snapshot, true).follow_up.unwrap();
+    assert!(next.message.contains("Verify result"));
+    snapshot.todos[2].requires_user_auth = Some(crate::TodoUserAuth {
+        reason: "Sign in to DEV to verify the UI".into(),
+    });
+    let blocked = policy.decide_after_turn(&snapshot, true);
+    assert!(blocked.follow_up.is_none());
+    assert!(
+        blocked
+            .notice
+            .unwrap()
+            .contains("Sign in to DEV to verify the UI")
+    );
+    assert!(is_incomplete_todo(&snapshot.todos[2]));
+    assert!(policy.resume_idle_plan(&snapshot).notice.is_none());
+    snapshot.todos[2].requires_user_auth = None;
+    assert!(policy.resume_idle_plan(&snapshot).follow_up.is_some());
+    snapshot.todos[2].status = "completed".into();
+    assert_eq!(
+        policy.decide_after_turn(&snapshot, true),
+        Decision::default()
+    );
+    assert_eq!(policy.resume_idle_plan(&snapshot), Decision::default());
 }

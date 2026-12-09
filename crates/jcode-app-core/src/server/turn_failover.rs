@@ -205,8 +205,44 @@ pub(super) async fn process_reserved_message_with_server_failover(
     enabled: bool,
     display_role: Option<crate::session::StoredDisplayRole>,
 ) -> anyhow::Result<()> {
-    let reminder = system_reminder.clone();
     let mut guard = agent.lock().await;
+    guard.validate_server_turn(lease)?;
+    // Plan at external ingress, not on server wakes or execution retries. A
+    // planning failure must never enter the execution failover path.
+    let mut intake_attempts = 0;
+    let plan = loop {
+        match guard
+            .plan_user_assignment(content, &images, display_role)
+            .await
+        {
+            Ok(plan) => break plan,
+            Err(error) => {
+                if !enabled || intake_attempts >= MAX_SERVER_FAILOVERS {
+                    return Err(error);
+                }
+                let message = crate::util::format_error_chain(&error);
+                let Some(target) = pick_failover_target(&guard, &message) else {
+                    return Err(error);
+                };
+                if let Err(switch_error) = apply_failover_target(&mut guard, &target, &event_tx) {
+                    crate::logging::warn(&format!(
+                        "Task intake failover to {} failed: {switch_error}",
+                        target.spec
+                    ));
+                    return Err(error);
+                }
+                intake_attempts += 1;
+            }
+        }
+    };
+    let system_reminder = match plan {
+        Some(plan) => Some(match system_reminder {
+            Some(reminder) => format!("{reminder}\n\n{plan}"),
+            None => plan,
+        }),
+        None => system_reminder,
+    };
+    let reminder = system_reminder.clone();
     if display_role.is_none()
         && !crate::todo::is_auto_poke_message(content)
         && let Err(error) = super::runtime_ssh_loops::rearm_on_user_turn(guard.session_id())
@@ -422,9 +458,17 @@ mod tests {
             &self,
             messages: &[Message],
             _: &[ToolDefinition],
-            _: &str,
+            system: &str,
             _: Option<&str>,
         ) -> anyhow::Result<EventStream> {
+            if system.starts_with("You are Jcode's task intake planner.") {
+                return Ok(Box::pin(futures::stream::iter([
+                    Ok(StreamEvent::TextDelta(
+                        r#"{"kind":"existing_or_conversation"}"#.into(),
+                    )),
+                    Ok(StreamEvent::MessageEnd { stop_reason: None }),
+                ])));
+            }
             let on_openai = *self.on_openai.lock().unwrap();
             self.calls.lock().unwrap().push((on_openai, messages.len()));
             if !on_openai {

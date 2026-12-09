@@ -116,11 +116,21 @@ fn remote_todos_render_and_refresh_without_reading_local_todos() {
     app.remote_session_id = Some("cloud-todos-test".into());
     let payload = |status: &str| {
         serde_json::json!({
-        "todos": [{"id":"cloud-only", "content":"Remote task", "priority":"high", "status":status}],
+        "todos": [
+                {"id":"cloud-only", "content":"Remote task", "priority":"high", "status":status},
+                {"id":"waiting", "content":"Still pending", "priority":"high", "status":"pending"}
+            ],
         "plan": {}, "goals": []
     }).to_string()
     };
     app.receive_remote_todos("cloud-todos-test".into(), payload("pending"));
+    assert!(super::commands::handle_session_command(&mut app, "/todos on"));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    let mut draw = |app: &App| {
+        terminal.draw(|frame| crate::tui::ui::draw(frame, app)).unwrap();
+        terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>()
+    };
+    assert!(!draw(&app).contains("✓ Remote task"));
     app.toggle_todo_card();
     let card = app
         .display_messages
@@ -135,8 +145,9 @@ fn remote_todos_render_and_refresh_without_reading_local_todos() {
         .find(|m| m.role == "todos")
         .unwrap();
     assert!(card.content.contains("completed"));
-    app.set_todos_view_enabled(true, true);
-    assert!(app.todos_view_markdown.contains("Remote task"));
+    let text = draw(&app);
+    assert!(text.contains("✓ Remote task"), "{text}");
+    assert!(text.contains("[todo] Still pending"), "{text}");
 
     // Late replies and cached state from the old session must not leak.
     app.remote_session_id = Some("another-cloud-session".into());

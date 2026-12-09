@@ -178,6 +178,7 @@ struct RecordingProvider {
     calls: Arc<AtomicUsize>,
     progress_session: Arc<std::sync::Mutex<Option<String>>>,
     progress_turns: usize,
+    complete_plan: bool,
 }
 
 #[async_trait::async_trait]
@@ -190,6 +191,13 @@ impl Provider for RecordingProvider {
         _: Option<&str>,
     ) -> Result<EventStream> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.complete_plan && call > 1 {
+            if let Some(session_id) = self.progress_session.lock().unwrap().as_ref() {
+                let mut todos = todo::load_todos(session_id)?;
+                todos[call - 2].status = "completed".into();
+                todo::save_todos(session_id, &todos)?;
+            }
+        }
         if call <= self.progress_turns {
             if let Some(session_id) = self.progress_session.lock().unwrap().as_ref() {
                 let mut snapshot = open_snapshot();
@@ -246,6 +254,7 @@ async fn productive_remote_campaign_exceeds_old_turn_cap_then_stops_on_no_progre
             calls: Arc::clone(&calls),
             progress_session: Arc::clone(&progress_session),
             progress_turns: 40,
+            ..Default::default()
         }),
         crate::tool::Registry::empty(),
         home.path().to_str(),
@@ -740,4 +749,102 @@ fn poke_pause_rearms_on_next_user_turn_while_explicit_off_stays_off() {
         Some("todos_updated_after_interrupt")
     );
     assert!(state.poke_enabled);
+}
+
+#[test]
+fn exhausted_saved_plan_resumes_after_cooldown_without_user_input() {
+    use todo::followup::FollowUpKind;
+    let mut snapshot = open_snapshot();
+    snapshot.plan.user_intention = Some("Deliver a verified feature".into());
+    let mut state = enabled_state();
+    for _ in 0..todo::followup::INCOMPLETE_TODO_MAX_ATTEMPTS {
+        assert_eq!(
+            next_followup(&mut state, &snapshot).follow_up.unwrap().kind,
+            FollowUpKind::IncompleteTodos
+        );
+    }
+    let recovery = next_followup(&mut state, &snapshot).follow_up.unwrap();
+    assert_eq!(recovery.kind, FollowUpKind::DiagnoseStalledPlan);
+    let deadline = state.plan_recovery_at.unwrap();
+    let mut restored: LoopState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    assert!(
+        decide_idle_plan(&mut restored, &snapshot, deadline - 1)
+            .follow_up
+            .is_none()
+    );
+    let next = decide_idle_plan(&mut restored, &snapshot, deadline)
+        .follow_up
+        .unwrap();
+    assert_eq!(next.kind, FollowUpKind::DiagnoseStalledPlan);
+    assert!(next.message.contains("finish remote work"));
+    assert_eq!(
+        restored.plan_recovery_at,
+        Some(deadline + STALLED_PLAN_RETRY_SECS)
+    );
+    // Legacy persisted stalls lacked a scheduled retry and recover on scan.
+    state.plan_recovery_at = None;
+    assert_eq!(
+        decide_idle_plan(&mut state, &snapshot, deadline)
+            .follow_up
+            .unwrap()
+            .kind,
+        FollowUpKind::DiagnoseStalledPlan
+    );
+}
+
+#[tokio::test]
+async fn saved_plan_runs_to_verified_end_after_a_report_without_new_input() {
+    let _lock = crate::storage::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _restore = RestoreHome(jcode_env::var_os("JCODE_HOME"));
+    crate::env::set_var("JCODE_HOME", home.path());
+    crate::config::Config::invalidate_cache();
+    let provider = RecordingProvider {
+        complete_plan: true,
+        ..Default::default()
+    };
+    let mut agent = Agent::new_with_initial_working_dir(
+        Arc::new(provider.clone()),
+        crate::tool::Registry::empty(),
+        home.path().to_str(),
+    );
+    let id = agent.session_id().to_string();
+    *provider.progress_session.lock().unwrap() = Some(id.clone());
+    let mut snapshot = open_snapshot();
+    snapshot.plan.user_intention = Some("Finish and verify work".into());
+    snapshot.todos.push(todo::TodoItem {
+        id: "verify".into(),
+        content: "Verify result".into(),
+        status: "pending".into(),
+        ..Default::default()
+    });
+    todo::save_plan(&id, &snapshot.plan).unwrap();
+    todo::save_todos(&id, &snapshot.todos).unwrap();
+    initialize_remote_session(&id, true).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    super::super::turn_failover::process_locked_message_with_server_failover(
+        &mut agent,
+        "Continue the saved assignment",
+        Vec::new(),
+        None,
+        tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+    assert!(
+        todo::load_todos(&id)
+            .unwrap()
+            .iter()
+            .all(|todo| todo.status == "completed")
+    );
+    let mut followups = 0;
+    while let Ok(event) = rx.try_recv() {
+        if matches!(event, ServerEvent::Notification { from_name, .. } if from_name.as_deref() == Some("daemon continuation"))
+        {
+            followups += 1;
+        }
+    }
+    assert_eq!(followups, 2);
 }

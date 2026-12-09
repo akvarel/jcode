@@ -31,6 +31,8 @@ pub const INCOMPLETE_TODO_MAX_ATTEMPTS: u8 = 3;
 pub struct IncompleteTodoBudget {
     fingerprint: Option<Vec<TodoItem>>,
     attempts: u8,
+    #[serde(default)]
+    recovery_attempted: bool,
 }
 
 impl IncompleteTodoBudget {
@@ -50,6 +52,7 @@ impl IncompleteTodoBudget {
         if self.fingerprint.as_ref() != Some(&fingerprint) {
             self.fingerprint = Some(fingerprint);
             self.attempts = 0;
+            self.recovery_attempted = false;
         }
         if self.attempts >= INCOMPLETE_TODO_MAX_ATTEMPTS {
             return false;
@@ -145,6 +148,7 @@ impl TodoEffects {
 #[serde(rename_all = "snake_case")]
 pub enum FollowUpKind {
     IncompleteTodos,
+    DiagnoseStalledPlan,
     LongSessionReview,
     GateDigest,
     Ownership,
@@ -190,6 +194,26 @@ impl Decision {
     }
 }
 
+fn blocked_plan_notice(snapshot: &TodoSnapshot) -> Option<String> {
+    let mut blockers: Vec<_> = snapshot
+        .todos
+        .iter()
+        .filter(|todo| is_incomplete_todo(todo))
+        .filter_map(|todo| {
+            let reason = todo
+                .requires_user_auth
+                .as_ref()
+                .map(|auth| auth.reason.trim())
+                .filter(|reason| !reason.is_empty())
+                .or_else(|| todo_cannot_complete_reason(todo, &snapshot.goals))?;
+            Some(format!("- {}: {reason}", todo.content))
+        })
+        .collect();
+    blockers.dedup();
+    (!blockers.is_empty())
+        .then(|| format!("Task incomplete. Plan blocked:\n{}", blockers.join("\n")))
+}
+
 type CanonicalTodoWork = Vec<(String, String, Option<String>, String)>;
 
 /// Per-session follow-up state. Keep one per session and reuse it across turns.
@@ -205,12 +229,86 @@ pub struct FollowUpPolicy {
     #[serde(default)]
     last_ownership_work: Option<CanonicalTodoWork>,
     incomplete_budget: IncompleteTodoBudget,
+    #[serde(default)]
+    incomplete_stall_reported: bool,
+    #[serde(default)]
+    reported_plan_blocker: Option<String>,
     gate_digest_enabled: bool,
     gate_digest_delivered: bool,
 }
 
 pub fn is_incomplete_todo(todo: &TodoItem) -> bool {
     !todo_status_is_completed(&todo.status) && !todo_status_is_cancelled(&todo.status)
+}
+
+fn actionable_todos(snapshot: &TodoSnapshot) -> Vec<&TodoItem> {
+    snapshot
+        .todos
+        .iter()
+        .filter(|todo| is_incomplete_todo(todo))
+        .filter(|todo| {
+            !todo_requires_user_auth(todo)
+                && !todo
+                    .assigned_to
+                    .as_ref()
+                    .is_some_and(|id| snapshot.running_workers.contains(id))
+                && !todo_goal_cannot_complete(todo, &snapshot.goals)
+                && !todo_waits_on_running_task(todo, |id| {
+                    snapshot
+                        .running_background_tasks
+                        .iter()
+                        .any(|running| running == id)
+                })
+        })
+        .collect()
+}
+
+fn has_execution_plan(snapshot: &TodoSnapshot) -> bool {
+    snapshot
+        .plan
+        .user_intention
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn ready_plan_steps(snapshot: &TodoSnapshot) -> Vec<&TodoItem> {
+    let actionable = actionable_todos(snapshot);
+    let mut ready = Vec::new();
+    let todos: Vec<_> = snapshot.todos.iter().collect();
+    let mut earlier = Vec::new();
+    for phase in crate::stages::stage_layout(&todos) {
+        for lane in &phase.lanes {
+            let Some(step) = lane
+                .items
+                .iter()
+                .map(|&i| todos[i])
+                .find(|step| is_incomplete_todo(step))
+            else {
+                continue;
+            };
+            let complete = |id: &str| {
+                todos
+                    .iter()
+                    .any(|todo| todo.id == id && todo_status_is_completed(&todo.status))
+            };
+            let phase_ready = match &step.lane_after {
+                Some(ids) => ids.iter().all(|id| complete(id)),
+                None => earlier
+                    .iter()
+                    .copied()
+                    .all(|todo: &TodoItem| !is_incomplete_todo(todo)),
+            };
+            if phase_ready
+                && step.blocked_by.iter().all(|id| complete(id))
+                && actionable.contains(&step)
+                && !crate::stages::lane_requests_worker(step)
+            {
+                ready.push(step);
+            }
+        }
+        earlier.extend(phase.item_indices().map(|i| todos[i]));
+    }
+    ready
 }
 
 fn canonical_todo_work(todos: &[TodoItem]) -> CanonicalTodoWork {
@@ -318,24 +416,11 @@ impl FollowUpPolicy {
         }
 
         let incomplete: Vec<&TodoItem> = todos.iter().filter(|t| is_incomplete_todo(t)).collect();
-        let actionable: Vec<&TodoItem> = incomplete
-            .iter()
-            .copied()
-            .filter(|todo| {
-                !todo_requires_user_auth(todo)
-                    && !todo
-                        .assigned_to
-                        .as_ref()
-                        .is_some_and(|id| snapshot.running_workers.contains(id))
-                    && !todo_goal_cannot_complete(todo, goals)
-                    && !todo_waits_on_running_task(todo, |id| {
-                        snapshot
-                            .running_background_tasks
-                            .iter()
-                            .any(|running| running == id)
-                    })
-            })
-            .collect();
+        let actionable = if has_execution_plan(snapshot) {
+            ready_plan_steps(snapshot)
+        } else {
+            actionable_todos(snapshot)
+        };
         let delivery_message = if actionable.is_empty() {
             crate::undelivered_goal_message(todos, goals)
         } else {
@@ -345,7 +430,8 @@ impl FollowUpPolicy {
             // Waiting is not resistance or completion. A completion wake will
             // re-enter the policy with fresh runtime facts and a fresh budget.
             self.incomplete_budget = IncompleteTodoBudget::default();
-            return Decision::default();
+            self.incomplete_stall_reported = false;
+            return self.report_plan_blocker(snapshot);
         }
 
         if self.gate_digest_enabled && !todos.is_empty() && snapshot.long_session_review_due {
@@ -361,11 +447,13 @@ impl FollowUpPolicy {
         }
 
         if !actionable.is_empty() {
-            return self.poke_incomplete(&actionable);
+            self.reported_plan_blocker = None;
+            return self.poke_incomplete(&actionable, has_execution_plan(snapshot));
         }
 
         // Completing or removing the list ends the prior poke cycle.
         self.incomplete_budget = IncompleteTodoBudget::default();
+        self.incomplete_stall_reported = false;
         if todos.is_empty() && delivery_message.is_none() {
             // Stay armed: a todo-free turn must not disable poking for later
             // turns that do leave work open.
@@ -497,7 +585,48 @@ impl FollowUpPolicy {
         Decision::default().with_effects(effects)
     }
 
-    fn poke_incomplete(&mut self, incomplete: &[&TodoItem]) -> Decision {
+    /// Reconcile only plan execution, not turn-end quality gates. The same
+    /// persisted retry budget is used whether the session was idle or active.
+    pub fn resume_idle_plan(&mut self, snapshot: &TodoSnapshot) -> Decision {
+        if !self.is_enabled() || !has_execution_plan(snapshot) {
+            return Decision::default();
+        }
+        let ready = ready_plan_steps(snapshot);
+        if ready.is_empty() {
+            return self.report_plan_blocker(snapshot);
+        }
+        self.reported_plan_blocker = None;
+        let mut decision = self.poke_incomplete(&ready, true);
+        if let Some(followup) = &mut decision.follow_up {
+            if followup.kind == FollowUpKind::IncompleteTodos {
+                followup.notice = format!("Resuming saved plan: {}", ready[0].content);
+            }
+        }
+        decision
+    }
+
+    /// Reopen an exhausted plan for diagnosis, not another batch of ordinary nudges.
+    pub fn retry_stalled_plan(&mut self) {
+        self.incomplete_budget.recovery_attempted = false;
+        self.incomplete_stall_reported = false;
+    }
+
+    fn report_plan_blocker(&mut self, snapshot: &TodoSnapshot) -> Decision {
+        if !has_execution_plan(snapshot) {
+            return Decision::default();
+        }
+        let notice = blocked_plan_notice(snapshot);
+        if self.reported_plan_blocker == notice {
+            return Decision::default();
+        }
+        self.reported_plan_blocker = notice.clone();
+        Decision {
+            notice,
+            ..Decision::default()
+        }
+    }
+
+    fn poke_incomplete(&mut self, incomplete: &[&TodoItem], recover: bool) -> Decision {
         self.final_response_requested = false;
         // Open work begins a new completion cycle.
         self.gate_digest_delivered = false;
@@ -505,12 +634,39 @@ impl FollowUpPolicy {
         self.last_ownership_fingerprint = None;
         self.last_ownership_work = None;
         let todos: Vec<_> = incomplete.iter().map(|todo| (*todo).clone()).collect();
-        let message = build_actionable_poke_message(&todos);
-        if !self.incomplete_budget.allow_follow_up(&todos) {
-            // Stop after three automatic retries without progress. Keep the
-            // configured enablement so changed work can start a fresh budget.
-            return Decision::default();
+        let mut message = build_actionable_poke_message(&todos);
+        if recover {
+            message.push_str("\nContinue the saved plan now: perform the next available step, not a progress report. Keep unfinished steps open and verify the requested outcome before reporting completion. If no independent step remains and you need user intervention, record the exact blocker and required action without marking the task done.");
         }
+        if !self.incomplete_budget.allow_follow_up(&todos) {
+            // Escalate once per unchanged plan, even when it stalled before
+            // this daemon upgrade. The persisted budget prevents reload loops.
+            if recover && !std::mem::replace(&mut self.incomplete_budget.recovery_attempted, true) {
+                self.incomplete_stall_reported = false;
+                return Decision::send(
+                    FollowUpKind::DiagnoseStalledPlan,
+                    format!(
+                        "{message}\n\nRecovery mode: ordinary continuation stalled. Inspect the last attempt and its tool results to identify why the next step did not advance. Choose a materially different, authorized approach and execute its first verifiable action now. Do not retry the same operation or just describe the alternative. Keep the saved plan. Update it only with demonstrated progress or a verified blocker. If a user action is genuinely required, report the exact action and the evidence, using requires_user_auth for login or cannot_complete on the affected goal for other verified blockers. Do not claim completion without evidence."
+                    ),
+                    "Plan stalled. Diagnosing the cause and trying a different approach.",
+                );
+            }
+            if std::mem::replace(&mut self.incomplete_stall_reported, true) {
+                return Decision::default();
+            }
+            return Decision {
+                notice: Some(if recover {
+                    format!(
+                        "Task incomplete: {} ready step(s) remain. The next recovery attempt is deferred.",
+                        todos.len()
+                    )
+                } else {
+                    crate::unfinished_todo_notice(todos.len())
+                }),
+                ..Decision::default()
+            };
+        }
+        self.incomplete_stall_reported = false;
         // Open todos mean the model is iterating; gate exhaustion only trips
         // when the gate itself stops moving.
         self.gate_attempts = 0;
