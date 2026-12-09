@@ -8,9 +8,16 @@ async fn idle_plan_watchdog_resumes_answered_session_without_user_prompt() {
     let _home = ScopedEnvVar::set("JCODE_HOME", temp.path().to_str().unwrap());
     let _wake_mode = ScopedEnvVar::set("JCODE_WAKE_MODE", "internal");
     let provider = Arc::new(StreamingMockProvider::default());
-    for _ in 0..3 {
+    for index in 0..=3 {
         provider.queue_response(vec![
-            StreamEvent::TextDelta("Saved plan picked up.".to_string()),
+            StreamEvent::TextDelta(
+                if index == 3 {
+                    "Alternative attempted."
+                } else {
+                    "Saved plan picked up."
+                }
+                .to_string(),
+            ),
             StreamEvent::MessageEnd { stop_reason: None },
         ]);
     }
@@ -60,11 +67,11 @@ async fn idle_plan_watchdog_resumes_answered_session_without_user_prompt() {
     super::super::orchestration_watchdog::reconcile_idle_plans(&sessions, &context).await;
     timeout(Duration::from_secs(5), async {
         while let Some(event) = rx.recv().await.map(unwrap_test_turn_event) {
-            if matches!(event, ServerEvent::TextDelta { text } if text.contains("Saved plan picked up.")) {
+            if matches!(event, ServerEvent::TextDelta { text } if text.contains("Alternative attempted.")) {
                 return;
             }
         }
         panic!("session closed before its saved plan resumed");
-    }).await.expect("watchdog should start a tracked turn for saved work");
+    }).await.expect("watchdog should escalate to a recovery turn without a user prompt");
     let _finished = agent.lock().await;
 }

@@ -31,6 +31,8 @@ pub const INCOMPLETE_TODO_MAX_ATTEMPTS: u8 = 3;
 pub struct IncompleteTodoBudget {
     fingerprint: Option<Vec<TodoItem>>,
     attempts: u8,
+    #[serde(default)]
+    recovery_attempted: bool,
 }
 
 impl IncompleteTodoBudget {
@@ -50,6 +52,7 @@ impl IncompleteTodoBudget {
         if self.fingerprint.as_ref() != Some(&fingerprint) {
             self.fingerprint = Some(fingerprint);
             self.attempts = 0;
+            self.recovery_attempted = false;
         }
         if self.attempts >= INCOMPLETE_TODO_MAX_ATTEMPTS {
             return false;
@@ -145,6 +148,7 @@ impl TodoEffects {
 #[serde(rename_all = "snake_case")]
 pub enum FollowUpKind {
     IncompleteTodos,
+    DiagnoseStalledPlan,
     LongSessionReview,
     GateDigest,
     Ownership,
@@ -421,7 +425,7 @@ impl FollowUpPolicy {
         }
 
         if !actionable.is_empty() {
-            return self.poke_incomplete(&actionable);
+            return self.poke_incomplete(&actionable, has_execution_plan(snapshot));
         }
 
         // Completing or removing the list ends the prior poke cycle.
@@ -568,14 +572,16 @@ impl FollowUpPolicy {
         if ready.is_empty() {
             return Decision::default();
         }
-        let mut decision = self.poke_incomplete(&ready);
+        let mut decision = self.poke_incomplete(&ready, true);
         if let Some(followup) = &mut decision.follow_up {
-            followup.notice = format!("Resuming saved plan: {}", ready[0].content);
+            if followup.kind == FollowUpKind::IncompleteTodos {
+                followup.notice = format!("Resuming saved plan: {}", ready[0].content);
+            }
         }
         decision
     }
 
-    fn poke_incomplete(&mut self, incomplete: &[&TodoItem]) -> Decision {
+    fn poke_incomplete(&mut self, incomplete: &[&TodoItem], recover: bool) -> Decision {
         self.final_response_requested = false;
         // Open work begins a new completion cycle.
         self.gate_digest_delivered = false;
@@ -585,8 +591,18 @@ impl FollowUpPolicy {
         let todos: Vec<_> = incomplete.iter().map(|todo| (*todo).clone()).collect();
         let message = build_actionable_poke_message(&todos);
         if !self.incomplete_budget.allow_follow_up(&todos) {
-            // Stop after three automatic retries without progress. Keep the
-            // configured enablement so changed work can start a fresh budget.
+            // Escalate once per unchanged plan, even when it stalled before
+            // this daemon upgrade. The persisted budget prevents reload loops.
+            if recover && !std::mem::replace(&mut self.incomplete_budget.recovery_attempted, true) {
+                self.incomplete_stall_reported = false;
+                return Decision::send(
+                    FollowUpKind::DiagnoseStalledPlan,
+                    format!(
+                        "{message}\n\nRecovery mode: ordinary continuation stalled. Inspect the last attempt and its tool results to identify why the next step did not advance. Choose a materially different, authorized approach and execute its first verifiable action now. Do not retry the same operation or just describe the alternative. Keep the saved plan. Update it only with demonstrated progress or a verified blocker. If a user action is genuinely required, report the exact action and the evidence, using requires_user_auth for login or cannot_complete on the affected goal for other verified blockers. Do not claim completion without evidence."
+                    ),
+                    "Plan stalled. Diagnosing the cause and trying a different approach.",
+                );
+            }
             if std::mem::replace(&mut self.incomplete_stall_reported, true) {
                 return Decision::default();
             }

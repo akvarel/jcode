@@ -1006,6 +1006,16 @@ fn idle_plan_resumes_in_order_with_the_same_budget_as_active_turns() {
                 .is_some()
         );
     }
+    let recovery = policy.resume_idle_plan(&snapshot).follow_up.unwrap();
+    assert_eq!(recovery.kind, FollowUpKind::DiagnoseStalledPlan);
+    assert!(
+        recovery
+            .message
+            .contains("execute its first verifiable action")
+    );
+    assert!(is_auto_poke_message(&recovery.message));
+    let persisted = serde_json::to_string(&policy).unwrap();
+    let mut policy: FollowUpPolicy = serde_json::from_str(&persisted).unwrap();
     let stalled = policy.resume_idle_plan(&snapshot);
     assert!(stalled.follow_up.is_none());
     assert!(stalled.notice.is_some());
