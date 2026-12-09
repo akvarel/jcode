@@ -518,32 +518,19 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             }
         },
         Some(Command::Run {
-            message,
+            ref message,
             json,
             ndjson,
-            plan_ref,
+            ref plan_ref,
         }) => {
-            let message = match plan_ref.as_deref() {
-                Some(reference) => {
-                    let context = crate::todo::handoff::context(reference, args.resume.as_deref())?;
-                    format!("{message}\n\n{context}")
-                }
-                None => message,
-            };
-            register_on_demand_server_spawner_for_run(
-                args.provider,
-                args.model.clone(),
-                args.provider_profile.clone(),
-            );
-            commands::run_single_message_command(
-                &args.provider,
-                args.model.as_deref(),
-                args.resume.as_deref(),
-                &message,
+            server_lifecycle::run_headless_command(
+                &args,
+                message,
+                plan_ref.as_deref(),
                 json,
                 ndjson,
             )
-            .await?;
+            .await?
         }
         Some(Command::Login {
             provider: login_provider,
@@ -1264,8 +1251,7 @@ pub(crate) use server_lifecycle::{
     maybe_prompt_server_bootstrap_login, server_is_running, spawn_server, wait_for_resuming_server,
 };
 use server_lifecycle::{
-    register_on_demand_server_spawner_for_run, run_server_keepalive,
-    spawn_owned_server_with_announce, spawn_server_with_executable,
+    run_server_keepalive, spawn_owned_server_with_announce, spawn_server_with_executable,
     wait_for_existing_reload_server,
 };
 #[cfg(all(test, unix))]

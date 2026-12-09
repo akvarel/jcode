@@ -619,3 +619,33 @@ pub(super) async fn run_server_keepalive(
         }
     }
 }
+
+pub(super) async fn run_headless_command(
+    args: &Args,
+    message: &str,
+    plan_ref: Option<&str>,
+    json: bool,
+    ndjson: bool,
+) -> Result<()> {
+    let message = match plan_ref {
+        Some(reference) => {
+            let context = crate::todo::handoff::context(reference, args.resume.as_deref())?;
+            std::borrow::Cow::Owned(format!("{message}\n\n{context}"))
+        }
+        None => std::borrow::Cow::Borrowed(message),
+    };
+    register_on_demand_server_spawner_for_run(
+        args.provider,
+        args.model.clone(),
+        args.provider_profile.clone(),
+    );
+    commands::run_single_message_command(
+        &args.provider,
+        args.model.as_deref(),
+        args.resume.as_deref(),
+        &message,
+        json,
+        ndjson,
+    )
+    .await
+}

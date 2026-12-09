@@ -14,13 +14,14 @@ use crate::protocol::{
 };
 use anyhow::Result;
 use async_trait::async_trait;
-use jcode_swarm_core::{derive_swarm_task_label, validate_swarm_tldr};
+use jcode_swarm_core::validate_swarm_tldr;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
 const REQUEST_ID: u64 = 1;
 
+mod spawn;
 mod transport;
 use transport::{send_request, send_request_with_timeout};
 
@@ -1229,84 +1230,7 @@ impl Tool for CommunicateTool {
                 }
             }
 
-            "spawn" => {
-                let label = params.required_spawn_label()?;
-                // A linked worker owns one lane in the coordinator's todo
-                // list: the lane named `label` in `phase` (default: the active
-                // phase). When it does not exist it is created with one todo
-                // named after the label, with the prompt as its details. The
-                // worker's own todo list is that lane and syncs only it.
-                let prompt = params.spawn_initial_message();
-                let (lane_id, seeded_count) = if params.standalone {
-                    anyhow::ensure!(
-                        params.phase.is_none(),
-                        "Standalone spawn cannot select a plan phase"
-                    );
-                    anyhow::ensure!(prompt.is_some(), "Standalone spawn requires a prompt");
-                    (None, 0)
-                } else {
-                    let todos = crate::todo::load_todos(&ctx.session_id).unwrap_or_default();
-                    let title = derive_swarm_task_label(&label).unwrap_or_else(|| label.clone());
-                    let (updated, lane_id) = crate::todo::stages::ensure_spawn_lane(
-                        &todos,
-                        &label,
-                        params.phase,
-                        &title,
-                        prompt.as_deref(),
-                        &{
-                            let mut n = todos.len() + 1;
-                            while todos.iter().any(|t| t.id == format!("lane-{n}")) {
-                                n += 1;
-                            }
-                            format!("lane-{n}")
-                        },
-                    );
-                    if updated != todos {
-                        crate::todo::save_todos(&ctx.session_id, &updated)?;
-                    }
-                    let seeded_count =
-                        crate::todo::stages::lane_todos_for_worker(&updated, &lane_id).len();
-                    (Some(lane_id), seeded_count)
-                };
-                let request = Request::CommSpawn {
-                    id: REQUEST_ID,
-                    session_id: ctx.session_id.clone(),
-                    working_dir: params.working_dir.clone(),
-                    initial_message: params.spawn_initial_message(),
-                    request_nonce: None,
-                    spawn_mode: params.spawn_mode.clone(),
-                    model: params.model.clone(),
-                    // Worker effort is not agent-controlled: the server applies
-                    // `agents.swarm_effort` (default "low").
-                    effort: None,
-                    label: Some(label),
-                    lane_id: lane_id.clone(),
-                };
-
-                match send_request(request).await {
-                    Ok(ServerEvent::CommSpawnResponse { new_session_id, .. })
-                        if !new_session_id.is_empty() =>
-                    {
-                        if let Some(lane_id) = lane_id {
-                            let plan_ref =
-                                crate::todo::handoff::reference(&ctx.session_id, &lane_id);
-                            Ok(ToolOutput::new(format!(
-                                "Spawned new agent: {new_session_id}\nLane {lane_id}: {seeded_count} todo item(s) prepopulated before startup and synced to your lane. Coordinator plan reference: {plan_ref}"
-                            )).with_metadata(serde_json::json!({"session_id": new_session_id, "lane": lane_id, "plan_ref": plan_ref, "seeded_todo_count": seeded_count, "lane_synced": true})))
-                        } else {
-                            Ok(ToolOutput::new(format!("Spawned standalone agent: {new_session_id}"))
-                                .with_metadata(serde_json::json!({"session_id": new_session_id, "lane_synced": false})))
-                        }
-                    }
-                    Ok(response) => {
-                        ensure_success(&response)?;
-                        Err(anyhow::anyhow!(
-                            "Spawn succeeded but new session ID was not returned."
-                        ))
-                    }
-                    Err(e) => Err(anyhow::anyhow!("Failed to spawn agent: {}", e)),
-                }
-            }
+            "spawn" => spawn::execute(&params, &ctx).await,
 
             "list_models" => {
                 let request = Request::CommListModels {
