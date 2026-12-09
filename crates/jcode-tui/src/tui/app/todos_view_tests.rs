@@ -150,7 +150,7 @@ fn todos_view_markdown_keeps_status_but_omits_internal_metadata() {
 
     assert!(markdown.contains("**1/2 completed** (50%) · 1 doing · 0 pending"));
     assert!(markdown.contains("- [doing] Validate confidence side panel"));
-    assert!(markdown.contains("- [done] Finish completed item"));
+    assert!(markdown.contains("- ✓ Finish completed item"));
     assert!(!markdown.contains("  - confidence:"));
     assert!(!markdown.contains("completion confidence:"));
     assert!(!markdown.contains("Session ID"));
@@ -175,7 +175,7 @@ fn todos_view_hash_changes_when_confidence_changes() {
 }
 
 #[test]
-fn todos_view_markdown_is_bounded_and_keeps_group_context() {
+fn todos_view_markdown_keeps_all_items_and_group_context() {
     let mut grouped_a = todo(
         "g1",
         "Cut frame allocs",
@@ -246,8 +246,14 @@ fn todos_view_markdown_is_bounded_and_keeps_group_context() {
         "{markdown}"
     );
     assert!(!markdown.contains("Feedback loop:"), "{markdown}");
-    assert!(markdown.contains("_… and 4 more._"), "{markdown}");
-    assert_eq!(markdown.matches("- [").count(), 8, "{markdown}");
+    assert!(markdown.contains("- ✓ Batch draw calls"), "{markdown}");
+    for index in 0..8 {
+        assert!(
+            markdown.contains(&format!("- [todo] Extra item {index}")),
+            "{markdown}"
+        );
+    }
+    assert_eq!(markdown.matches("- [").count(), 11, "{markdown}");
 }
 
 #[test]
