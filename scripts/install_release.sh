@@ -22,6 +22,14 @@ if [[ "$#" -gt 0 ]]; then
   exit 1
 fi
 
+# The fork release line must carry the coordinator plan and executor handoff.
+# Merge from the previously deployed integration branch before installing.
+required_fork_commit=d62f104dbfb9d26a8a2196981b8a03df1a816edb
+if ! git -C "$repo_root" merge-base --is-ancestor "$required_fork_commit" HEAD; then
+  echo "Release source is missing the required coordinator plan/handoff patch ($required_fork_commit). Merge the previous fork integration before installing." >&2
+  exit 1
+fi
+
 case "$profile" in
   release-lto)
     echo "Building with LTO (this takes a few minutes)..."

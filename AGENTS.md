@@ -53,6 +53,15 @@ The release-publishing workflow remains removed. Retain existing CI and run
 releases to Homebrew, AUR, or GitHub Releases as part of local updates.
 
 Build and install with `scripts/install_release.sh --fast` from a clean commit.
+
+Start every future fork update from the last deployed integration commit and
+merge the upstream release into a new integration branch. The coordinator
+plan-before-execution and scoped `--plan-ref`/standalone handoff are required
+fork behavior, anchored at `d62f104db`. The release installer refuses a source
+revision without that ancestor. Run the intake, failover, todo policy, swarm
+handoff and CLI reference regression tests on every integration, including
+when resolving conflicts. Do not replace the fork branch with upstream or
+bypass the release check.
 The legacy `~/.jcode/scripts/update-jcode-fork.sh` is not the update procedure:
 it performs protected-branch/force-push operations and uses obsolete install paths.
 
