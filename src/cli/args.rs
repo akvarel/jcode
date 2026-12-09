@@ -222,6 +222,10 @@ pub(crate) enum Command {
         #[arg(long, conflicts_with = "json")]
         ndjson: bool,
 
+        /// Read only the assigned step or lane from a coordinator's saved plan
+        #[arg(long, value_name = "SESSION/STEP_OR_LANE")]
+        plan_ref: Option<String>,
+
         /// The message to send
         message: String,
     },
