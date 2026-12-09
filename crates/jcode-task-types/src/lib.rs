@@ -431,6 +431,14 @@ where
     Ok(value)
 }
 
+/// A step-local blocker released by a separately verified todo in this plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TodoStepBlocker {
+    pub reason: String,
+    pub verification_step: String,
+}
+
 /// `TodoItem::lane_owner` value that requests an auto-spawned swarm worker.
 pub const LANE_OWNER_WORKER: &str = "worker";
 
@@ -487,9 +495,10 @@ pub struct TodoItem {
     /// pair as one `{ids, reason}` object. Meaningless without dependencies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_reason: Option<String>,
-    /// Paused until the user authenticates. Items have no other block: legacy
-    /// `external_blocker` and `completely_blocked` fields are ignored on load,
-    /// so old sessions resume as ordinary actionable work.
+    /// Pause only this step until the referenced verification has evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_blocker: Option<TodoStepBlocker>,
+    /// Paused until the user authenticates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_user_auth: Option<TodoUserAuth>,
     /// Worker session ID, or reserved `@self` for an explicit start by this

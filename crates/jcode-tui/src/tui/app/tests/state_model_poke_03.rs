@@ -23,6 +23,7 @@ fn test_cloud_handoff_defers_turn_end_auto_poke_without_disarming_it() {
                     completion_confidence: None,
                     confidence_history: Vec::new(),
                     waiting_reason: None,
+                    step_blocker: None,
                     requires_user_auth: None,
                     waiting_on: Vec::new(),
                 }],
@@ -2416,6 +2417,7 @@ fn test_poke_arms_auto_poke_until_todos_are_done() {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],
@@ -2456,6 +2458,7 @@ fn test_poke_status_reports_current_state() {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],
@@ -2517,6 +2520,7 @@ fn test_poke_off_disarms_and_clears_queued_followup() {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],
@@ -2573,6 +2577,7 @@ fn test_poke_queues_when_turn_is_in_progress() {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],
@@ -2616,6 +2621,7 @@ fn test_poke_queues_when_turn_is_in_progress() {
                     completion_confidence: None,
                     confidence_history: Vec::new(),
                     waiting_reason: None,
+                    step_blocker: None,
                     requires_user_auth: None,
                     waiting_on: Vec::new(),
                 },
@@ -2635,6 +2641,7 @@ fn test_poke_queues_when_turn_is_in_progress() {
                     completion_confidence: None,
                     confidence_history: Vec::new(),
                     waiting_reason: None,
+                    step_blocker: None,
                     requires_user_auth: None,
                     waiting_on: Vec::new(),
                 },
@@ -2695,6 +2702,7 @@ fn test_finish_turn_auto_pokes_again_when_todos_remain() {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],
@@ -2704,7 +2712,6 @@ fn test_finish_turn_auto_pokes_again_when_todos_remain() {
         app.auto_poke_incomplete_todos = true;
         app.is_processing = true;
         super::local::finish_turn(&mut app);
-
         assert!(app.pending_queued_dispatch);
         assert_eq!(app.queued_messages().len(), 1);
         assert!(app.queued_messages()[0].contains("Continue working, or update the todo tool."));
@@ -2735,6 +2742,7 @@ fn test_finish_turn_auto_poke_queues_confidence_summary_when_todos_done() {
                     completion_confidence: Some(crate::todo::ConfidenceState::Plausible),
                     confidence_history: Vec::new(),
                     waiting_reason: None,
+                    step_blocker: None,
                     requires_user_auth: None,
                     waiting_on: Vec::new(),
                 },
@@ -2754,6 +2762,7 @@ fn test_finish_turn_auto_poke_queues_confidence_summary_when_todos_done() {
                     completion_confidence: Some(crate::todo::ConfidenceState::Plausible),
                     confidence_history: Vec::new(),
                     waiting_reason: None,
+                    step_blocker: None,
                     requires_user_auth: None,
                     waiting_on: Vec::new(),
                 },
@@ -2780,7 +2789,6 @@ fn test_finish_turn_auto_poke_queues_confidence_summary_when_todos_done() {
         app.auto_poke_incomplete_todos = true;
         app.is_processing = true;
         super::local::finish_turn(&mut app);
-
         assert!(app.auto_poke_incomplete_todos);
         assert!(app.pending_queued_dispatch);
         assert_eq!(app.queued_messages.len(), 1);
@@ -2802,7 +2810,6 @@ fn test_finish_turn_auto_poke_queues_confidence_summary_when_todos_done() {
                 .iter()
                 .any(|msg| msg.content.contains("Double-checking confidence"))
         );
-
         // Dispatching the follow-up does not disarm the gate. If the model
         // finishes another turn without improving completion confidence, the
         // same validation follow-up is queued again.
@@ -2813,7 +2820,6 @@ fn test_finish_turn_auto_poke_queues_confidence_summary_when_todos_done() {
         assert!(app.auto_poke_incomplete_todos);
         assert!(app.pending_queued_dispatch);
         assert_eq!(app.queued_messages.len(), 1);
-
         // Once the model records sufficient completion confidence through the
         // todo tool, the next completion check requests one clean final answer.
         let mut validated = crate::todo::load_todos(&app.session.id).expect("load todos");
@@ -2850,7 +2856,6 @@ fn test_finish_turn_auto_poke_queues_confidence_summary_when_todos_done() {
             msg.content
                 .contains("All todos done. Completion confidence: verified.")
         }));
-
         // The final-answer turn itself must not enqueue another final-answer
         // turn, otherwise a successfully completed cycle loops forever.
         app.queued_messages.clear();
@@ -2870,6 +2875,7 @@ fn test_todo_completion_gate_detects_abrupt_confidence_increase() {
         confidence: Some(crate::todo::ConfidenceState::Speculative),
         completion_confidence: Some(crate::todo::ConfidenceState::Verified),
         waiting_reason: None,
+        step_blocker: None,
         requires_user_auth: None,
         waiting_on: Vec::new(),
         confidence_history: vec![
@@ -2878,7 +2884,6 @@ fn test_todo_completion_gate_detects_abrupt_confidence_increase() {
         ],
         ..Default::default()
     }]);
-
     assert_eq!(
         summary.completion_average,
         Some(crate::todo::ConfidenceState::Verified)
@@ -2896,6 +2901,7 @@ fn test_todo_completion_gate_allows_evidence_backed_confidence_steps() {
         confidence: Some(crate::todo::ConfidenceState::Verified),
         completion_confidence: Some(crate::todo::ConfidenceState::Verified),
         waiting_reason: None,
+        step_blocker: None,
         requires_user_auth: None,
         waiting_on: Vec::new(),
         confidence_history: vec![
@@ -2906,7 +2912,6 @@ fn test_todo_completion_gate_allows_evidence_backed_confidence_steps() {
         ],
         ..Default::default()
     }]);
-
     assert_eq!(
         summary.completion_average,
         Some(crate::todo::ConfidenceState::Verified)
@@ -2931,6 +2936,7 @@ fn test_finish_turn_challenges_confidence_spike_once() {
                 confidence: Some(crate::todo::ConfidenceState::Verified),
                 completion_confidence: Some(crate::todo::ConfidenceState::Verified),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
                 confidence_history: vec![
@@ -2959,7 +2965,6 @@ fn test_finish_turn_challenges_confidence_spike_once() {
         app.auto_poke_incomplete_todos = true;
         app.is_processing = true;
         super::local::finish_turn(&mut app);
-
         assert!(app.auto_poke_incomplete_todos);
         assert!(app.todo_confidence_spike_challenged);
         assert!(app.pending_queued_dispatch);
@@ -2978,7 +2983,6 @@ fn test_finish_turn_challenges_confidence_spike_once() {
         app.pending_queued_dispatch = false;
         app.is_processing = true;
         super::local::finish_turn(&mut app);
-
         assert!(app.auto_poke_incomplete_todos);
         assert!(app.todo_confidence_spike_challenged);
         assert!(app.pending_queued_dispatch);
@@ -2986,14 +2990,12 @@ fn test_finish_turn_challenges_confidence_spike_once() {
             app.queued_messages,
             vec![crate::todo::TODO_FINAL_RESPONSE_CONTINUATION_MESSAGE.to_string()]
         );
-
         // Finishing the synthetic final-response turn must not challenge the
         // same unchanged confidence history again.
         app.queued_messages.clear();
         app.pending_queued_dispatch = false;
         app.is_processing = true;
         super::local::finish_turn(&mut app);
-
         assert!(app.auto_poke_incomplete_todos);
         assert!(app.todo_confidence_spike_challenged);
         assert!(!app.pending_queued_dispatch);
@@ -3013,10 +3015,8 @@ fn test_todo_confidence_summary_hidden_queue_is_not_user_prompt() {
     let summary =
         "All todos are done. Todo confidence summary:\n- Weighted completion confidence: 94%."
             .to_string();
-
     let (user_messages, reminder, display_system_messages) =
         super::helpers::partition_queued_messages(Vec::new(), vec![summary.clone()]);
-
     assert!(user_messages.is_empty());
     assert!(display_system_messages.is_empty());
     assert_eq!(reminder.as_deref(), Some(summary.as_str()));
@@ -3044,6 +3044,7 @@ fn test_finish_turn_without_auto_poke_does_not_queue_confidence_summary() {
                 completion_confidence: Some(crate::todo::ConfidenceState::Plausible),
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],
@@ -3053,7 +3054,6 @@ fn test_finish_turn_without_auto_poke_does_not_queue_confidence_summary() {
         app.auto_poke_incomplete_todos = false;
         app.is_processing = true;
         super::local::finish_turn(&mut app);
-
         assert!(!app.pending_queued_dispatch);
         assert!(app.queued_messages().is_empty());
         assert!(

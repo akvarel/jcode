@@ -73,8 +73,8 @@ fn normalize_item_pauses(input: &mut Value) -> Result<()> {
                     bail!(
                         "{removed} was removed: todos cannot be blocked. Use waiting_on for \
                          running tasks or other agents, requires_user_auth when the step needs a login \
-                         or credential only the user has, or the goal's cannot_complete when the goal \
-                         is impossible. Otherwise keep working."
+                         or credential only the user has, step_blocker for a verified prerequisite, \
+                         or cannot_complete when the whole goal is impossible."
                     );
                 }
                 fields.remove(removed);
@@ -264,6 +264,7 @@ const UPDATE_FIELDS: &[&str] = &[
     "waiting_on",
     "waiting_reason",
     "requires_user_auth",
+    "step_blocker",
     "assigned_to",
     "intent",
 ];
@@ -1086,7 +1087,7 @@ impl Tool for TodoTool {
                             },
                             "requires_user_auth": {
                                 "type": ["object", "null"],
-                                "description": "Pause until the user completes an authentication you have no access to, such as a login, 2FA prompt, or credential. Approvals, decisions, retries, and waits on other agents (use waiting_on) do not qualify; a todo with neither pause stays yours to continue. null clears.",
+                                "description": "Pause until the user completes an authentication. Approvals, decisions, retries are not auth; for agent waits use waiting_on. null clears.",
                                 "required": ["reason"],
                                 "additionalProperties": false,
                                 "properties": {
@@ -1161,7 +1162,7 @@ impl Tool for TodoTool {
                             "feedback_loop_relevance": {
                                 "type": "string",
                                 "enum": ["indirect", "synthetic", "representative", "acceptance_blocked", "acceptance_aligned"],
-                                "description": "indirect: inspection/proxy; synthetic: mocks/custom harness; representative: real interfaces, partial workflow; acceptance_blocked: real workflow attempted but externally blocked; acceptance_aligned: real build/test/user workflow passed, never substitutes only."
+                                "description": "mocks/custom harness; real interfaces; externally blocked; acceptance never substitutes only."
                             },
                             "feedback_loop_coverage": {
                                 "type": "string",
@@ -1206,8 +1207,7 @@ impl Tool for TodoTool {
                 }
             }
         });
-        // Patch additions accept the same fields as full todos, plus an
-        // insertion position. Keep their declarations in sync for providers
+        // Keep additions in sync for strict-schema providers
         // that require every `required` entry to appear in `properties`.
         schema["properties"]["todos"]["items"]["properties"]["lane_dependencies"] = json!({
             "type": ["array", "null"], "minItems": 1, "uniqueItems": true,
@@ -1231,10 +1231,9 @@ impl Tool for TodoTool {
             "type": "string",
             "description": "New unique name; preserves identity and dependencies."
         });
+        add_properties["step_blocker"] = names::step_blocker_schema();
         schema["properties"]["add"]["items"]["properties"] = add_properties;
         schema["properties"]["add"]["items"]["additionalProperties"] = json!(false);
-        // Like update, phase items refer to add rather than repeating its
-        // fields. Runtime validation rejects unknown fields and membership.
         let item = json!({
             "type": "object",
             "required": ["name", "status", "priority", "confidence"],
@@ -1255,7 +1254,7 @@ impl Tool for TodoTool {
             "items": {"type": "object", "required": ["phase", "lanes"], "additionalProperties": false,
                 "properties": {"phase": {"type": "integer", "minimum": 1}, "lanes": {
                     "type": "array", "minItems": 1, "items": {"type": "object", "required": ["lane", "items"], "additionalProperties": false,
-                        "properties": {"lane": {"type": "string", "minLength": 1, "description": "Short name for this workstream's work, e.g. parser. Not a placeholder like main."}, "dependencies": {
+                        "properties": {"lane": {"type": "string", "minLength": 1, "description": "Workstream name."}, "dependencies": {
                             "type": ["array", "null"], "minItems": 1, "uniqueItems": true,
                             "items": {"type": "string", "minLength": 1},
                             "description": "Earlier-phase prerequisite task names; replaces phase barrier. Omit/null for normal ordering."
@@ -1308,6 +1307,7 @@ impl Tool for TodoTool {
                     todo.content
                 );
             }
+            names::validate_step_blockers(&todos)?;
             crate::todo::stages::normalize_lane_owners(&mut todos);
             crate::todo::store::validate_session_lane_dependencies(
                 &crate::storage::jcode_dir()?,

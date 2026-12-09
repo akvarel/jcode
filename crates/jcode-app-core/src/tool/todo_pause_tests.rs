@@ -376,3 +376,34 @@ fn pause_schema_is_shared_strict_and_carries_the_guidance() {
     assert!(goal.contains("Not for failures you can retry or work around"));
     assert!(!schema.to_string().contains("review_at"));
 }
+
+#[tokio::test]
+async fn legacy_goal_stop_can_be_replaced_by_named_verification_dependency() {
+    let _lock = crate::storage::lock_test_env();
+    let _home = HomeGuard(jcode_env::var_os("JCODE_HOME"));
+    let dir = tempfile::tempdir().unwrap();
+    crate::env::set_var("JCODE_HOME", dir.path());
+    let tool = TodoTool::new();
+    tool.execute(json!({"add":[item(json!({}))],"goals":[{"group":"release","delivery_state":"undelivered","cannot_complete":"DEV Zero Trust unavailable"}]}), context()).await.unwrap();
+    assert!(load_goals(SESSION).unwrap()[0].cannot_complete.is_some());
+    tool.execute(json!({
+        "add":[{"name":"Probe DEV dispatch","phase":1,"lane":"probe","status":"pending","priority":"high","confidence":"plausible","description":"Authenticated POST /dispatch must return 204"}],
+        "update":[{"name":"Deploy","step_blocker":{"reason":"DEV dispatch unavailable","verification_step":"Probe DEV dispatch"}}],
+        "goals":[{"group":"release","delivery_state":"undelivered","cannot_complete":""}]
+    }), context()).await.unwrap();
+    let todos = load_todos(SESSION).unwrap();
+    assert!(load_goals(SESSION).unwrap()[0].cannot_complete.is_none());
+    assert_eq!(
+        todos[0].step_blocker.as_ref().unwrap().verification_step,
+        todos[1].id
+    );
+    assert!(crate::todo::followup::unresolved_step_blocker(&todos[0], &todos).is_some());
+    tool.execute(json!({"update":[{"name":"Probe DEV dispatch","status":"completed","completion_confidence":"verified","description":"Authenticated DEV POST /dispatch returned HTTP 204"}]}), context()).await.unwrap();
+    let todos = load_todos(SESSION).unwrap();
+    assert!(crate::todo::followup::unresolved_step_blocker(&todos[0], &todos).is_none());
+    assert_eq!(todos[0].status, "pending");
+    assert_eq!(
+        load_goals(SESSION).unwrap()[0].delivery_state,
+        Some(crate::todo::DeliveryState::Undelivered)
+    );
+}

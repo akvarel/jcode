@@ -332,6 +332,7 @@ mod tests {
             details: Some("worker-authored details".into()),
             group: Some("server output reports".into()),
             stage: Some(9),
+            step_blocker: None,
             requires_user_auth: None,
             waiting_reason: None,
             waiting_on: vec!["worker-task".into()],
@@ -393,6 +394,7 @@ mod tests {
         let todo = crate::TodoItem {
             id: "validate".into(),
             status: "pending".into(),
+            step_blocker: None,
             requires_user_auth: None,
             waiting_reason: None,
             waiting_on: vec![

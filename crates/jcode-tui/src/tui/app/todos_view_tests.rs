@@ -91,6 +91,7 @@ fn todo(
         completion_confidence,
         confidence_history: Vec::new(),
         waiting_reason: None,
+        step_blocker: None,
         requires_user_auth: None,
         waiting_on: Vec::new(),
         blocked_by: Vec::new(),

@@ -748,6 +748,7 @@ fn load_sessions_prefers_todo_group_over_generated_title() {
             confidence: Some(crate::todo::ConfidenceState::Plausible),
             completion_confidence: None,
             waiting_reason: None,
+            step_blocker: None,
             requires_user_auth: None,
             waiting_on: Vec::new(),
             confidence_history: vec![crate::todo::ConfidenceState::Plausible],
@@ -833,6 +834,7 @@ fn load_sessions_keeps_custom_title_over_todo_group() {
             confidence: Some(crate::todo::ConfidenceState::Plausible),
             completion_confidence: None,
             waiting_reason: None,
+            step_blocker: None,
             requires_user_auth: None,
             waiting_on: Vec::new(),
             confidence_history: vec![crate::todo::ConfidenceState::Plausible],
@@ -1419,7 +1421,6 @@ fn summary_tracks_newest_message_timestamp_across_roles() {
         data.last_message_at.map(|t| t.to_rfc3339()),
         Some("2026-01-01T03:00:00+00:00".to_string())
     );
-
     let mut base: SessionMessageSummaryData = serde_json::from_str(
         r#"[{"role":"user","content":"a","timestamp":"2026-01-01T00:00:00Z"}]"#,
     )
@@ -1465,7 +1466,6 @@ fn external_previews_index_tool_blocks_at_their_own_weight() {
         ],
         "{index:?}"
     );
-
     let codex = temp.path().join("codex.jsonl");
     std::fs::write(
         &codex,

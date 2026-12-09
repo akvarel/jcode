@@ -175,6 +175,7 @@ fn dependency_todo(id: &str, task_id: &str) -> crate::todo::TodoItem {
         status: "pending".into(),
         priority: "high".into(),
         waiting_reason: None,
+        step_blocker: None,
         requires_user_auth: None,
         waiting_on: vec![task_id.into()],
         ..Default::default()

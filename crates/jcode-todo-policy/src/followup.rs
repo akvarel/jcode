@@ -194,6 +194,28 @@ impl Decision {
     }
 }
 
+/// A completed probe is not sufficient unless the verifier recorded evidence.
+pub fn unresolved_step_blocker<'a>(
+    todo: &'a TodoItem,
+    todos: &[TodoItem],
+) -> Option<&'a crate::TodoStepBlocker> {
+    let blocker = todo
+        .step_blocker
+        .as_ref()
+        .filter(|_| is_incomplete_todo(todo))?;
+    let verified = todos.iter().any(|probe| {
+        probe.id == blocker.verification_step
+            && probe.id != todo.id
+            && todo_status_is_completed(&probe.status)
+            && probe.completion_confidence == Some(crate::ConfidenceState::Verified)
+            && probe
+                .details
+                .as_deref()
+                .is_some_and(|evidence| !evidence.trim().is_empty())
+    });
+    (!verified).then_some(blocker)
+}
+
 fn blocked_plan_notice(snapshot: &TodoSnapshot) -> Option<String> {
     let mut blockers: Vec<_> = snapshot
         .todos
@@ -205,7 +227,11 @@ fn blocked_plan_notice(snapshot: &TodoSnapshot) -> Option<String> {
                 .as_ref()
                 .map(|auth| auth.reason.trim())
                 .filter(|reason| !reason.is_empty())
-                .or_else(|| todo_cannot_complete_reason(todo, &snapshot.goals))?;
+                .or_else(|| todo_cannot_complete_reason(todo, &snapshot.goals))
+                .or_else(|| {
+                    unresolved_step_blocker(todo, &snapshot.todos)
+                        .map(|blocker| blocker.reason.as_str())
+                })?;
             Some(format!("- {}: {reason}", todo.content))
         })
         .collect();
@@ -248,6 +274,7 @@ fn actionable_todos(snapshot: &TodoSnapshot) -> Vec<&TodoItem> {
         .filter(|todo| is_incomplete_todo(todo))
         .filter(|todo| {
             !todo_requires_user_auth(todo)
+                && unresolved_step_blocker(todo, &snapshot.todos).is_none()
                 && !todo
                     .assigned_to
                     .as_ref()

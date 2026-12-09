@@ -1398,6 +1398,7 @@ fn test_create_transfer_session_from_parent_copies_todos_and_uses_compacted_cont
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: vec!["parent-build-task".to_string()],
             }],
@@ -1587,6 +1588,7 @@ fn test_escape_interrupt_disables_auto_poke_while_processing() {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             },
@@ -2128,7 +2130,6 @@ fn test_model_picker_effort_variant_selection_stages_effort_in_remote_mode() {
 
     app.handle_key(KeyCode::Enter, KeyModifiers::empty())
         .unwrap();
-
     assert!(
         app.inline_interactive_state.is_none(),
         "picker should close"
@@ -2173,7 +2174,6 @@ fn test_model_picker_effort_variants_follow_each_route_vocabulary() {
                     .is_some_and(|route| route.api_method == api_method)
         })
     };
-
     assert!(has_route_effort("openai-oauth", "max"));
     assert!(has_route_effort("openai-oauth", "minimal"));
     assert!(has_route_effort("openrouter", "xhigh"));

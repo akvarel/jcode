@@ -112,10 +112,11 @@ pub(crate) fn dispatchable_lanes(todos: &[TodoItem]) -> Vec<String> {
                 .filter(open)
                 .filter(|todo| crate::todo::stages::lane_id(todo) == item.id)
                 .collect();
-            !members.is_empty()
-                && members
-                    .iter()
-                    .any(|todo| crate::todo::stages::lane_requests_worker(todo))
+            members.first().is_some_and(|step| {
+                crate::todo::followup::unresolved_step_blocker(step, todos).is_none()
+            }) && members
+                .iter()
+                .any(|todo| crate::todo::stages::lane_requests_worker(todo))
                 && members.iter().all(|todo| todo.assigned_to.is_none())
         })
         .map(|item| item.id)

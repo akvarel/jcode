@@ -39,6 +39,7 @@ async fn background_dependencies_validate_session_and_arm_wake() {
         })
         .await;
     let item = TodoItem {
+        step_blocker: None,
         requires_user_auth: None,
         waiting_reason: None,
         waiting_on: vec![task.task_id.clone()],
@@ -55,6 +56,7 @@ async fn background_dependencies_validate_session_and_arm_wake() {
         .is_err()
     );
     let unknown = TodoItem {
+        step_blocker: None,
         requires_user_auth: None,
         waiting_reason: None,
         waiting_on: vec!["missing-task".into()],
@@ -142,6 +144,7 @@ async fn await_dependencies_validate_before_delivery_and_accept_terminal_race() 
     crate::storage::write_json_fast(&path, &state).unwrap();
     let manager = crate::background::BackgroundTaskManager::new();
     let item = TodoItem {
+        step_blocker: None,
         requires_user_auth: None,
         waiting_reason: None,
         waiting_on: vec![id.clone()],
@@ -153,6 +156,7 @@ async fn await_dependencies_validate_before_delivery_and_accept_terminal_race() 
             .is_err()
     );
     let invalid = TodoItem {
+        step_blocker: None,
         requires_user_auth: None,
         waiting_reason: None,
         waiting_on: vec!["await-unknown-1".into()],
@@ -260,6 +264,7 @@ async fn missing_historical_dependencies_allow_unrelated_writes_but_not_new_refs
             content: "old".into(),
             status: "completed".into(),
             priority: "high".into(),
+            step_blocker: None,
             requires_user_auth: None,
             waiting_reason: None,
             waiting_on: vec!["removed-bg-task".into()],

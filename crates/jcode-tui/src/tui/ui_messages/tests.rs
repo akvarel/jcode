@@ -1450,6 +1450,7 @@ fn render_todos_message_shows_grouped_card_with_status_glyphs() {
                 .then_some(crate::todo::ConfidenceState::Plausible),
             confidence_history: Vec::new(),
             waiting_reason: None,
+            step_blocker: None,
             requires_user_auth: None,
             waiting_on: Vec::new(),
             blocked_by: Vec::new(),
@@ -1535,6 +1536,7 @@ fn render_todos_message_shows_goal_scores_without_verbose_feedback() {
         confidence: Some(crate::todo::ConfidenceState::Plausible),
         completion_confidence: None,
         waiting_reason: None,
+        step_blocker: None,
         requires_user_auth: None,
         waiting_on: Vec::new(),
         confidence_history: vec![
@@ -1599,6 +1601,7 @@ fn render_todos_message_shows_user_intention_when_understanding_is_unclear() {
         completion_confidence: None,
         confidence_history: Vec::new(),
         waiting_reason: None,
+        step_blocker: None,
         requires_user_auth: None,
         waiting_on: Vec::new(),
         blocked_by: Vec::new(),
@@ -1687,6 +1690,7 @@ fn render_todos_message_uses_readable_semantic_colors() {
         completion_confidence: None,
         confidence_history: Vec::new(),
         waiting_reason: None,
+        step_blocker: None,
         requires_user_auth: None,
         waiting_on: Vec::new(),
         blocked_by: Vec::new(),
@@ -1937,6 +1941,7 @@ fn render_todos_message_collapses_passing_quality_gates() {
         completion_confidence: Some(crate::todo::ConfidenceState::Validated),
         confidence_history: Vec::new(),
         waiting_reason: None,
+        step_blocker: None,
         requires_user_auth: None,
         waiting_on: Vec::new(),
         blocked_by: Vec::new(),
@@ -2018,6 +2023,7 @@ fn render_todos_message_wraps_goal_scores_at_narrow_widths() {
         completion_confidence: None,
         confidence_history: Vec::new(),
         waiting_reason: None,
+        step_blocker: None,
         requires_user_auth: None,
         waiting_on: Vec::new(),
         blocked_by: Vec::new(),
@@ -2064,6 +2070,7 @@ fn render_todos_message_packs_multiple_goal_gates_per_row() {
         completion_confidence: None,
         confidence_history: Vec::new(),
         waiting_reason: None,
+        step_blocker: None,
         requires_user_auth: None,
         waiting_on: Vec::new(),
         blocked_by: Vec::new(),
@@ -2137,6 +2144,7 @@ fn render_todo_tool_result_uses_borderless_card_with_goal_scores() {
         confidence: Some(crate::todo::ConfidenceState::Plausible),
         completion_confidence: None,
         waiting_reason: None,
+        step_blocker: None,
         requires_user_auth: None,
         waiting_on: Vec::new(),
         confidence_history: vec![
@@ -3165,10 +3173,8 @@ fn render_tool_message_shows_intent_and_technical_preview_on_one_line() {
             thought_signature: None,
         }),
     };
-
     let lines = render_tool_message(&msg, 120, crate::config::DiffDisplayMode::Off);
     let rendered = extract_line_text(&lines[0]);
-
     assert!(rendered.contains("bash · Verify compact progress card · $ cargo test"));
     assert_eq!(lines.len(), 1, "Bash output is hidden by default");
     crate::tui::ui::tools_ui::tests_tool_call_details_override::set(false);
@@ -3196,10 +3202,8 @@ fn render_tool_message_hides_technical_preview_by_default() {
             thought_signature: None,
         }),
     };
-
     let lines = render_tool_message(&msg, 120, crate::config::DiffDisplayMode::Off);
     let rendered = extract_line_text(&lines[0]);
-
     assert!(
         rendered.contains("bash · Verify compact progress card"),
         "rendered={rendered}"
@@ -3231,10 +3235,8 @@ fn render_tool_message_keeps_error_summary_when_details_hidden() {
             thought_signature: None,
         }),
     };
-
     let lines = render_tool_message(&msg, 120, crate::config::DiffDisplayMode::Off);
     let rendered = extract_line_text(&lines[0]);
-
     assert!(
         rendered.contains("Run the test suite ·"),
         "normal intent and token suffix should remain: {rendered}"
@@ -3270,14 +3272,12 @@ fn render_tool_message_shows_token_badge() {
             thought_signature: None,
         }),
     };
-
     let lines = render_tool_message(&msg, 120, crate::config::DiffDisplayMode::Off);
     let badge_span = lines[0]
         .spans
         .iter()
         .find(|span| span.content.contains("1.9k tok"))
         .expect("missing token badge");
-
     assert_eq!(badge_span.style.fg, Some(rgb(118, 118, 118)));
 }
 

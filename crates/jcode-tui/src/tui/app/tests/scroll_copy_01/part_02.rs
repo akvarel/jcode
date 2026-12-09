@@ -476,6 +476,7 @@ fn test_remote_escape_interrupt_pauses_auto_poke_while_processing() {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             },

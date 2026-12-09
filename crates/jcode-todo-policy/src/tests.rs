@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn background_dependencies_block_only_for_running_ids() {
     let todo = TodoItem {
+        step_blocker: None,
         requires_user_auth: None,
         waiting_reason: None,
         waiting_on: vec!["task-a".into()],
@@ -615,6 +616,7 @@ fn todo(content: &str, status: &str, group: Option<&str>) -> TodoItem {
         completion_confidence: None,
         confidence_history: Vec::new(),
         blocked_by: Vec::new(),
+        step_blocker: None,
         requires_user_auth: None,
         waiting_reason: None,
         waiting_on: Vec::new(),

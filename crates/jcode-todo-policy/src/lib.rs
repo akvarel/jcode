@@ -36,7 +36,7 @@ pub use jcode_task_types::{
     Autonomy, ConfidenceState, DeliveryState, Difficulty, FeedbackLoopCoverage,
     FeedbackLoopRelevance, FeedbackLoopState, FeedbackLoopTraceability, IntentUnderstanding,
     IterationMaturity, LANE_OWNER_WORKER, TodoGoal, TodoGoalChange, TodoGoalField, TodoItem,
-    TodoPlan, TodoPlanChange, TodoPlanField, TodoUserAuth, VerificationState,
+    TodoPlan, TodoPlanChange, TodoPlanField, TodoStepBlocker, TodoUserAuth, VerificationState,
 };
 
 /// Return the canonical todo status for model-written status vocabulary.

@@ -194,6 +194,7 @@ fn completed_cycle_rearms_auto_poke_only_when_default_on() {
             confidence: Some(crate::todo::ConfidenceState::Verified),
             completion_confidence: Some(crate::todo::ConfidenceState::Verified),
             waiting_reason: None,
+            step_blocker: None,
             requires_user_auth: None,
             waiting_on: Vec::new(),
             confidence_history: vec![

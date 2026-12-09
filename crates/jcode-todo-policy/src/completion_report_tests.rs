@@ -17,6 +17,7 @@ fn uncapped_and_preserves_every_todo_field() {
             confidence_history: vec![ConfidenceState::Speculative, ConfidenceState::Verified],
             assigned_to: Some("worker".into()),
             blocked_by: vec!["dependency".into()],
+            step_blocker: None,
             requires_user_auth: None,
             waiting_reason: None,
             waiting_on: vec!["background-task".into()],

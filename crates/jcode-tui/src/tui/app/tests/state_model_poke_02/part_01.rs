@@ -1172,6 +1172,7 @@ fn test_context_command_reports_session_context_snapshot() {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],
@@ -1519,7 +1520,6 @@ fn test_agent_model_picker_inherit_row_uses_provider_default_when_inherited_mode
             .as_ref()
             .expect("agent model picker should open");
         let inherit_entry = picker.entries.first().expect("inherit row should exist");
-
         assert_eq!(inherit_entry.name, "use global default [session]");
         assert!(matches!(
             inherit_entry.action,

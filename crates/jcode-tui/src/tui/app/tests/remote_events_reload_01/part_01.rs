@@ -1353,6 +1353,7 @@ fn test_remote_done_does_not_duplicate_daemon_pokes() {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],
@@ -1662,7 +1663,6 @@ fn test_reload_recovery_turn_runs_before_user_queued_followups() {
     let _guard = rt.enter();
     let mut remote = crate::tui::backend::RemoteConnection::dummy();
     remote.mark_history_loaded();
-
     // A user follow-up was queued before a mid-turn reload, and History
     // reports the turn was interrupted, so a recovery continuation is queued.
     app.queued_messages.push("queued before reload".to_string());

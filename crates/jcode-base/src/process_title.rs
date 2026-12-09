@@ -237,6 +237,7 @@ mod tests {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 blocked_by: Vec::new(),
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_reason: None,
                 waiting_on: Vec::new(),

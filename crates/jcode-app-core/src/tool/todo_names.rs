@@ -116,6 +116,19 @@ fn normalize_item(item: &mut Value, previous: &[Value]) -> Result<bool> {
     Ok(true)
 }
 
+fn resolve_blocker(item: &mut Value, catalog: &[Value]) -> Result<()> {
+    if let Some(step) = item
+        .get_mut("step_blocker")
+        .and_then(|blocker| blocker.get_mut("verification_step"))
+    {
+        let name = step
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("verification_step must be a todo name"))?;
+        *step = json!(resolve_name(catalog, name)?);
+    }
+    Ok(())
+}
+
 fn resolve_dependencies(value: &mut Value, catalog: &[Value]) -> Result<()> {
     if value.is_null() {
         return Ok(());
@@ -215,6 +228,11 @@ pub(super) fn normalize_public_input(input: &mut Value, previous: &[Value]) -> R
         for phase in phases {
             if let Some(lanes) = phase.get_mut("lanes").and_then(Value::as_array_mut) {
                 for lane in lanes {
+                    if let Some(items) = lane.get_mut("items").and_then(Value::as_array_mut) {
+                        for item in items {
+                            resolve_blocker(item, &catalog)?;
+                        }
+                    }
                     if let Some(after) = lane.get_mut("after") {
                         resolve_dependencies(after, &catalog)?;
                     }
@@ -225,6 +243,7 @@ pub(super) fn normalize_public_input(input: &mut Value, previous: &[Value]) -> R
     for key in ["todos", "add"] {
         if let Some(items) = input.get_mut(key).and_then(Value::as_array_mut) {
             for item in items {
+                resolve_blocker(item, &catalog)?;
                 if let Some(after) = item.get_mut("lane_after") {
                     resolve_dependencies(after, &catalog)?;
                 }
@@ -284,6 +303,7 @@ pub(super) fn normalize_public_input(input: &mut Value, previous: &[Value]) -> R
                 if let Some(after) = fields.get_mut("lane_after") {
                     resolve_dependencies(after, &reference_catalog)?;
                 }
+                resolve_blocker(update, &reference_catalog)?;
             }
         }
     }
@@ -343,4 +363,36 @@ pub(super) fn public_todos(todos: &[TodoItem]) -> Result<Value> {
         }
     }
     Ok(value)
+}
+
+pub(super) fn step_blocker_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Separate probe must finish verified with observed result in description.",
+        "required": ["reason", "verification_step"],
+        "additionalProperties": false,
+        "properties": {
+            "reason": {"type": "string", "minLength": 1},
+            "verification_step": {"type": "string", "minLength": 1}
+        }
+    })
+}
+
+pub(super) fn validate_step_blockers(todos: &[TodoItem]) -> Result<()> {
+    for todo in todos {
+        if let Some(blocker) = &todo.step_blocker {
+            if blocker.reason.trim().is_empty()
+                || blocker.verification_step == todo.id
+                || !todos
+                    .iter()
+                    .any(|probe| probe.id == blocker.verification_step)
+            {
+                bail!(
+                    "step_blocker for {:?} requires a reason and a different existing verification step",
+                    todo.content
+                );
+            }
+        }
+    }
+    Ok(())
 }
