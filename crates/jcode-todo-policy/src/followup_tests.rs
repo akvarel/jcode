@@ -956,3 +956,69 @@ fn documented_stop_exempts_its_todos_from_validation_nudges() {
         followup.message
     );
 }
+
+#[test]
+fn idle_plan_resumes_in_order_with_the_same_budget_as_active_turns() {
+    let mut snapshot = TodoSnapshot {
+        plan: TodoPlan {
+            user_intention: Some("Finish the assignment".into()),
+            ..Default::default()
+        },
+        todos: vec![
+            TodoItem {
+                id: "first".into(),
+                content: "Implement feature".into(),
+                status: "pending".into(),
+                ..Default::default()
+            },
+            TodoItem {
+                id: "second".into(),
+                content: "Verify result".into(),
+                status: "pending".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut policy = FollowUpPolicy::new(true);
+    snapshot.todos[0].waiting_on = vec!["build".into()];
+    snapshot.running_background_tasks = vec!["build".into()];
+    assert!(policy.resume_idle_plan(&snapshot).follow_up.is_none());
+    assert!(
+        policy
+            .decide_after_turn(&snapshot, true)
+            .follow_up
+            .is_none()
+    );
+    snapshot.running_background_tasks.clear();
+    let prompt = policy
+        .resume_idle_plan(&snapshot)
+        .follow_up
+        .unwrap()
+        .message;
+    assert!(prompt.contains("Implement feature"));
+    assert!(!prompt.contains("Verify result"));
+    for _ in 1..INCOMPLETE_TODO_MAX_ATTEMPTS {
+        assert!(
+            policy
+                .decide_after_turn(&snapshot, true)
+                .follow_up
+                .is_some()
+        );
+    }
+    let stalled = policy.resume_idle_plan(&snapshot);
+    assert!(stalled.follow_up.is_none());
+    assert!(stalled.notice.is_some());
+    assert!(policy.resume_idle_plan(&snapshot).notice.is_none());
+    snapshot.todos[0].status = "completed".into();
+    assert!(
+        policy
+            .resume_idle_plan(&snapshot)
+            .follow_up
+            .unwrap()
+            .message
+            .contains("Verify result")
+    );
+    policy.disable();
+    assert!(policy.resume_idle_plan(&snapshot).follow_up.is_none());
+}

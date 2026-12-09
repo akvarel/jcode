@@ -215,6 +215,76 @@ pub fn is_incomplete_todo(todo: &TodoItem) -> bool {
     !todo_status_is_completed(&todo.status) && !todo_status_is_cancelled(&todo.status)
 }
 
+fn actionable_todos(snapshot: &TodoSnapshot) -> Vec<&TodoItem> {
+    snapshot
+        .todos
+        .iter()
+        .filter(|todo| is_incomplete_todo(todo))
+        .filter(|todo| {
+            !todo_requires_user_auth(todo)
+                && !todo
+                    .assigned_to
+                    .as_ref()
+                    .is_some_and(|id| snapshot.running_workers.contains(id))
+                && !todo_goal_cannot_complete(todo, &snapshot.goals)
+                && !todo_waits_on_running_task(todo, |id| {
+                    snapshot
+                        .running_background_tasks
+                        .iter()
+                        .any(|running| running == id)
+                })
+        })
+        .collect()
+}
+
+fn has_execution_plan(snapshot: &TodoSnapshot) -> bool {
+    snapshot
+        .plan
+        .user_intention
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn ready_plan_steps(snapshot: &TodoSnapshot) -> Vec<&TodoItem> {
+    let actionable = actionable_todos(snapshot);
+    let mut ready = Vec::new();
+    let todos: Vec<_> = snapshot.todos.iter().collect();
+    let mut earlier = Vec::new();
+    for phase in crate::stages::stage_layout(&todos) {
+        for lane in &phase.lanes {
+            let Some(step) = lane
+                .items
+                .iter()
+                .map(|&i| todos[i])
+                .find(|step| is_incomplete_todo(step))
+            else {
+                continue;
+            };
+            let complete = |id: &str| {
+                todos
+                    .iter()
+                    .any(|todo| todo.id == id && todo_status_is_completed(&todo.status))
+            };
+            let phase_ready = match &step.lane_after {
+                Some(ids) => ids.iter().all(|id| complete(id)),
+                None => earlier
+                    .iter()
+                    .copied()
+                    .all(|todo: &TodoItem| !is_incomplete_todo(todo)),
+            };
+            if phase_ready
+                && step.blocked_by.iter().all(|id| complete(id))
+                && actionable.contains(&step)
+                && !crate::stages::lane_requests_worker(step)
+            {
+                ready.push(step);
+            }
+        }
+        earlier.extend(phase.item_indices().map(|i| todos[i]));
+    }
+    ready
+}
+
 fn canonical_todo_work(todos: &[TodoItem]) -> CanonicalTodoWork {
     let mut items: Vec<_> = todos
         .iter()
@@ -320,24 +390,11 @@ impl FollowUpPolicy {
         }
 
         let incomplete: Vec<&TodoItem> = todos.iter().filter(|t| is_incomplete_todo(t)).collect();
-        let actionable: Vec<&TodoItem> = incomplete
-            .iter()
-            .copied()
-            .filter(|todo| {
-                !todo_requires_user_auth(todo)
-                    && !todo
-                        .assigned_to
-                        .as_ref()
-                        .is_some_and(|id| snapshot.running_workers.contains(id))
-                    && !todo_goal_cannot_complete(todo, goals)
-                    && !todo_waits_on_running_task(todo, |id| {
-                        snapshot
-                            .running_background_tasks
-                            .iter()
-                            .any(|running| running == id)
-                    })
-            })
-            .collect();
+        let actionable = if has_execution_plan(snapshot) {
+            ready_plan_steps(snapshot)
+        } else {
+            actionable_todos(snapshot)
+        };
         let delivery_message = if actionable.is_empty() {
             crate::undelivered_goal_message(todos, goals)
         } else {
@@ -499,6 +556,23 @@ impl FollowUpPolicy {
             .with_effects(effects);
         }
         Decision::default().with_effects(effects)
+    }
+
+    /// Reconcile only plan execution, not turn-end quality gates. The same
+    /// persisted retry budget is used whether the session was idle or active.
+    pub fn resume_idle_plan(&mut self, snapshot: &TodoSnapshot) -> Decision {
+        if !self.is_enabled() || !has_execution_plan(snapshot) {
+            return Decision::default();
+        }
+        let ready = ready_plan_steps(snapshot);
+        if ready.is_empty() {
+            return Decision::default();
+        }
+        let mut decision = self.poke_incomplete(&ready);
+        if let Some(followup) = &mut decision.follow_up {
+            followup.notice = format!("Resuming saved plan: {}", ready[0].content);
+        }
+        decision
     }
 
     fn poke_incomplete(&mut self, incomplete: &[&TodoItem]) -> Decision {

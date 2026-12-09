@@ -1,5 +1,7 @@
 use super::*;
 
+mod idle_plans;
+
 pub(super) fn swarm_watch_runtime(
     summary: &crate::protocol::PlanGraphStatus,
     in_flight_workers: usize,
@@ -49,6 +51,14 @@ pub(super) fn spawn(server: &Server) {
     let watchdog_swarm_plans = Arc::clone(&server.swarm_state.plans);
     let watchdog_swarm_coordinators = Arc::clone(&server.swarm_state.coordinators);
     let watchdog_swarm_members = Arc::clone(&server.swarm_state.members);
+    let sessions = Arc::clone(&server.sessions);
+    let turn_context = live_turn::LiveTurnSwarmContext::new(
+        &server.swarm_state.members,
+        &server.swarm_state.swarms_by_id,
+        &server.event_history,
+        &server.event_counter,
+        &server.swarm_event_tx,
+    );
     tokio::spawn(async move {
         let interval_secs = match jcode_env::var("JCODE_ORCHESTRATION_WATCHDOG_INTERVAL_SECS") {
             Ok(value) => match value.parse::<u64>() {
@@ -114,6 +124,7 @@ pub(super) fn spawn(server: &Server) {
             }
             let orphaned = crate::background::global().reconcile_orphaned_tasks().await;
             let watched = crate::background::global().reconcile_watchdog_tasks().await;
+            idle_plans::reconcile(&sessions, &turn_context).await;
             if swarm_reconciled > 0 || orphaned > 0 || watched > 0 {
                 crate::logging::info(&format!(
                     "Orchestration watchdog reconciled {} swarm, {} orphaned, and {} watched background task(s)",
@@ -123,3 +134,6 @@ pub(super) fn spawn(server: &Server) {
         }
     });
 }
+
+#[cfg(test)]
+pub(super) use idle_plans::reconcile as reconcile_idle_plans;

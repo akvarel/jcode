@@ -460,6 +460,46 @@ fn snapshot(session_id: &str) -> Result<todo::followup::TodoSnapshot> {
     ))
 }
 
+pub(super) fn idle_plan_followup(session_id: &str) -> Result<todo::followup::Decision> {
+    initialize_remote_session(session_id, crate::config::config().features.auto_poke)?;
+    let _lock = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let path = state_path(session_id)?;
+    let mut state = read_state(&path)?;
+    if !state.poke_enabled
+        || state.rearm_on_user_turn
+        || state
+            .workflow
+            .as_ref()
+            .is_some_and(|workflow| !workflow.active || workflow.plan_only)
+    {
+        return Ok(Default::default());
+    }
+    let mut snapshot = snapshot(session_id)?;
+    set_running_workers(session_id, &mut snapshot);
+    let decision = state.policy.resume_idle_plan(&snapshot);
+    if let Some(notice) = decision
+        .follow_up
+        .as_ref()
+        .map(|f| &f.notice)
+        .or(decision.notice.as_ref())
+    {
+        state.turns += u64::from(decision.follow_up.is_some());
+        state.last_notice = Some(notice.clone());
+        crate::storage::write_json(&path, &state)?;
+    }
+    Ok(decision)
+}
+
+fn set_running_workers(session_id: &str, snapshot: &mut todo::followup::TodoSnapshot) {
+    snapshot.running_workers = snapshot
+        .todos
+        .iter()
+        .filter_map(|todo| todo.assigned_to.as_ref())
+        .filter(|id| id.as_str() != session_id && crate::turn_cancel_registry::has_active_turn(id))
+        .cloned()
+        .collect();
+}
+
 fn apply_effects(session_id: &str, effects: &todo::followup::TodoEffects) -> Result<()> {
     if effects.clear_gate_observations {
         todo::clear_gate_observations(session_id)?;
@@ -519,15 +559,7 @@ pub(super) async fn run_reserved_followups(
             return Ok(());
         }
         let mut snapshot = snapshot(&session_id)?;
-        snapshot.running_workers = snapshot
-            .todos
-            .iter()
-            .filter_map(|todo| todo.assigned_to.as_ref())
-            .filter(|id| {
-                id.as_str() != session_id && crate::turn_cancel_registry::has_active_turn(id)
-            })
-            .cloned()
-            .collect();
+        set_running_workers(&session_id, &mut snapshot);
         // The process-backed task list cannot see durable await_members waits.
         // Keep those verified by the snapshot, replacing only process facts.
         snapshot
