@@ -194,6 +194,26 @@ impl Decision {
     }
 }
 
+fn blocked_plan_notice(snapshot: &TodoSnapshot) -> Option<String> {
+    let mut blockers: Vec<_> = snapshot
+        .todos
+        .iter()
+        .filter(|todo| is_incomplete_todo(todo))
+        .filter_map(|todo| {
+            let reason = todo
+                .requires_user_auth
+                .as_ref()
+                .map(|auth| auth.reason.trim())
+                .filter(|reason| !reason.is_empty())
+                .or_else(|| todo_cannot_complete_reason(todo, &snapshot.goals))?;
+            Some(format!("- {}: {reason}", todo.content))
+        })
+        .collect();
+    blockers.dedup();
+    (!blockers.is_empty())
+        .then(|| format!("Task incomplete. Plan blocked:\n{}", blockers.join("\n")))
+}
+
 type CanonicalTodoWork = Vec<(String, String, Option<String>, String)>;
 
 /// Per-session follow-up state. Keep one per session and reuse it across turns.
@@ -211,6 +231,8 @@ pub struct FollowUpPolicy {
     incomplete_budget: IncompleteTodoBudget,
     #[serde(default)]
     incomplete_stall_reported: bool,
+    #[serde(default)]
+    reported_plan_blocker: Option<String>,
     gate_digest_enabled: bool,
     gate_digest_delivered: bool,
 }
@@ -409,7 +431,7 @@ impl FollowUpPolicy {
             // re-enter the policy with fresh runtime facts and a fresh budget.
             self.incomplete_budget = IncompleteTodoBudget::default();
             self.incomplete_stall_reported = false;
-            return Decision::default();
+            return self.report_plan_blocker(snapshot);
         }
 
         if self.gate_digest_enabled && !todos.is_empty() && snapshot.long_session_review_due {
@@ -425,6 +447,7 @@ impl FollowUpPolicy {
         }
 
         if !actionable.is_empty() {
+            self.reported_plan_blocker = None;
             return self.poke_incomplete(&actionable, has_execution_plan(snapshot));
         }
 
@@ -570,8 +593,9 @@ impl FollowUpPolicy {
         }
         let ready = ready_plan_steps(snapshot);
         if ready.is_empty() {
-            return Decision::default();
+            return self.report_plan_blocker(snapshot);
         }
+        self.reported_plan_blocker = None;
         let mut decision = self.poke_incomplete(&ready, true);
         if let Some(followup) = &mut decision.follow_up {
             if followup.kind == FollowUpKind::IncompleteTodos {
@@ -579,6 +603,27 @@ impl FollowUpPolicy {
             }
         }
         decision
+    }
+
+    /// Reopen an exhausted plan for diagnosis, not another batch of ordinary nudges.
+    pub fn retry_stalled_plan(&mut self) {
+        self.incomplete_budget.recovery_attempted = false;
+        self.incomplete_stall_reported = false;
+    }
+
+    fn report_plan_blocker(&mut self, snapshot: &TodoSnapshot) -> Decision {
+        if !has_execution_plan(snapshot) {
+            return Decision::default();
+        }
+        let notice = blocked_plan_notice(snapshot);
+        if self.reported_plan_blocker == notice {
+            return Decision::default();
+        }
+        self.reported_plan_blocker = notice.clone();
+        Decision {
+            notice,
+            ..Decision::default()
+        }
     }
 
     fn poke_incomplete(&mut self, incomplete: &[&TodoItem], recover: bool) -> Decision {
@@ -589,7 +634,10 @@ impl FollowUpPolicy {
         self.last_ownership_fingerprint = None;
         self.last_ownership_work = None;
         let todos: Vec<_> = incomplete.iter().map(|todo| (*todo).clone()).collect();
-        let message = build_actionable_poke_message(&todos);
+        let mut message = build_actionable_poke_message(&todos);
+        if recover {
+            message.push_str("\nContinue the saved plan now: perform the next available step, not a progress report. Keep unfinished steps open and verify the requested outcome before reporting completion. If no independent step remains and you need user intervention, record the exact blocker and required action without marking the task done.");
+        }
         if !self.incomplete_budget.allow_follow_up(&todos) {
             // Escalate once per unchanged plan, even when it stalled before
             // this daemon upgrade. The persisted budget prevents reload loops.
@@ -607,7 +655,14 @@ impl FollowUpPolicy {
                 return Decision::default();
             }
             return Decision {
-                notice: Some(crate::unfinished_todo_notice(todos.len())),
+                notice: Some(if recover {
+                    format!(
+                        "Task incomplete: {} ready step(s) remain. The next recovery attempt is deferred.",
+                        todos.len()
+                    )
+                } else {
+                    crate::unfinished_todo_notice(todos.len())
+                }),
                 ..Decision::default()
             };
         }

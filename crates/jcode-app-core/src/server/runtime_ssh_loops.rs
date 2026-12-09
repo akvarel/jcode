@@ -20,6 +20,7 @@ struct Workflow {
 }
 
 const INTERRUPT_PAUSE_REARM_SECS: u64 = 5 * 60;
+const STALLED_PLAN_RETRY_SECS: u64 = 5 * 60;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +35,7 @@ struct LoopState {
     policy: todo::followup::FollowUpPolicy,
     turns: u64,
     last_notice: Option<String>,
+    plan_recovery_at: Option<u64>,
 }
 
 impl Default for LoopState {
@@ -49,6 +51,7 @@ impl Default for LoopState {
             policy: todo::followup::FollowUpPolicy::new(false),
             turns: 0,
             last_notice: None,
+            plan_recovery_at: None,
         }
     }
 }
@@ -151,6 +154,11 @@ pub(super) fn rearm_on_user_turn(session_id: &str) -> Result<bool> {
     }
     let mut state = read_state(&path)?;
     if !state.rearm_on_user_turn {
+        if state.poke_enabled {
+            state.policy.retry_stalled_plan();
+            state.plan_recovery_at = None;
+            crate::storage::write_json(&path, &state)?;
+        }
         return Ok(false);
     }
     state.user_prompt_since_pause = true;
@@ -476,7 +484,7 @@ pub(super) fn idle_plan_followup(session_id: &str) -> Result<todo::followup::Dec
     }
     let mut snapshot = snapshot(session_id)?;
     set_running_workers(session_id, &mut snapshot);
-    let decision = state.policy.resume_idle_plan(&snapshot);
+    let decision = decide_idle_plan(&mut state, &snapshot, now_unix_secs());
     if let Some(notice) = decision
         .follow_up
         .as_ref()
@@ -510,6 +518,33 @@ fn apply_effects(session_id: &str, effects: &todo::followup::TodoEffects) -> Res
     Ok(())
 }
 
+fn decide_idle_plan(
+    state: &mut LoopState,
+    snapshot: &todo::followup::TodoSnapshot,
+    now: u64,
+) -> todo::followup::Decision {
+    if state
+        .plan_recovery_at
+        .is_none_or(|deadline| now >= deadline)
+    {
+        state.policy.retry_stalled_plan();
+    }
+    let decision = state.policy.resume_idle_plan(snapshot);
+    remember_plan_recovery(state, &decision, now);
+    decision
+}
+
+fn remember_plan_recovery(state: &mut LoopState, decision: &todo::followup::Decision, now: u64) {
+    use todo::followup::FollowUpKind;
+    match decision.follow_up.as_ref().map(|followup| followup.kind) {
+        Some(FollowUpKind::DiagnoseStalledPlan) => {
+            state.plan_recovery_at = Some(now.saturating_add(STALLED_PLAN_RETRY_SECS));
+        }
+        Some(FollowUpKind::IncompleteTodos) => state.plan_recovery_at = None,
+        _ => {}
+    }
+}
+
 fn next_followup(
     state: &mut LoopState,
     snapshot: &todo::followup::TodoSnapshot,
@@ -522,6 +557,7 @@ fn next_followup(
         return Default::default();
     }
     let decision = state.policy.decide_after_turn(snapshot, true);
+    remember_plan_recovery(state, &decision, now_unix_secs());
     state.turns += u64::from(decision.follow_up.is_some());
     state.last_notice = decision
         .follow_up
