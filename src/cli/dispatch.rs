@@ -350,7 +350,15 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             message,
             json,
             ndjson,
+            plan_ref,
         }) => {
+            let message = match plan_ref.as_deref() {
+                Some(reference) => {
+                    let context = crate::todo::handoff::context(reference, args.resume.as_deref())?;
+                    format!("{message}\n\n{context}")
+                }
+                None => message,
+            };
             register_on_demand_server_spawner_for_run(
                 args.provider,
                 args.model.clone(),

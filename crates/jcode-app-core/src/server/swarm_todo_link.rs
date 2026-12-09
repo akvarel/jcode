@@ -282,13 +282,29 @@ pub(crate) fn assignment_brief(
         }
     };
     if !is_lane_task(task_id) {
-        return details_for(&mut todos, task_id, content);
+        let id = find_todo(&mut todos, task_id, content)?.id.clone();
+        let reference = plan_reference(coordinator_session, &id);
+        return Some(match details_for(&mut todos, task_id, content) {
+            Some(details) => format!("{reference}\n{details}"),
+            None => reference,
+        });
     }
     let lane = crate::todo::stages::lane_todos_for_worker(&todos, task_id);
     if lane.is_empty() {
         return None;
     }
-    Some(lane_brief(&lane))
+    Some(format!(
+        "{}\n{}",
+        plan_reference(coordinator_session, task_id),
+        lane_brief(&lane)
+    ))
+}
+
+fn plan_reference(coordinator_session: &str, task_id: &str) -> String {
+    format!(
+        "Coordinator plan reference: {}",
+        crate::todo::handoff::reference(coordinator_session, task_id)
+    )
 }
 
 fn lane_brief(lane: &[TodoItem]) -> String {
@@ -328,7 +344,11 @@ pub(crate) fn seed_spawn_lane(
     crate::todo::save_todos(coordinator_session, &todos)?;
     let seeded = crate::todo::link_worker_lane(coordinator_session, worker_session, task_id)?;
     anyhow::ensure!(!seeded.is_empty(), "Todo lane {task_id} has no open tasks");
-    Ok(lane_brief(&seeded))
+    Ok(format!(
+        "{}\n{}",
+        plan_reference(coordinator_session, task_id),
+        lane_brief(&seeded)
+    ))
 }
 
 pub(crate) fn spawn_lane_message(initial_message: Option<&str>, brief: &str) -> String {
@@ -905,6 +925,14 @@ mod tests {
         )
         .unwrap();
         let brief = seed_spawn_lane("spawn-coordinator", "spawn-worker", "lane:1:parser").unwrap();
+        assert!(brief.starts_with("Coordinator plan reference: spawn-coordinator/lane:1:parser\n"));
+        let step_brief = assignment_brief("spawn-coordinator", "p1", "task p1").unwrap();
+        assert!(step_brief.starts_with("Coordinator plan reference: spawn-coordinator/p1"));
+        assert!(assignment_brief("spawn-coordinator", "unplanned", "standalone work").is_none());
+        let snapshot =
+            crate::todo::handoff::context("spawn-coordinator/lane:1:parser", None).unwrap();
+        assert!(snapshot.contains("task p1"));
+        assert!(!snapshot.contains("task later"));
         let seeded = crate::todo::load_todos("spawn-worker").unwrap();
         assert_eq!(seeded.len(), 2);
         assert!(brief.contains("task p1"));
