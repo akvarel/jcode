@@ -742,6 +742,11 @@ pub fn build_auto_poke_message(incomplete_count: usize) -> String {
     )
 }
 
+/// Distinguish an exhausted continuation cycle from successful completion.
+pub fn unfinished_todo_notice(count: usize) -> String {
+    format!("Task incomplete: {count} actionable todo(s) remain. Automatic continuation stopped because the plan did not progress.")
+}
+
 /// Name the actionable subset so a model is not nudged to work on other todos
 /// whose background dependencies are still running. Keep the historical prefix
 /// for transcript classification and cap labels like the other gate prompts.

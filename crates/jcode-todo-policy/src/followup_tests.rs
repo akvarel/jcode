@@ -201,7 +201,10 @@ fn running_dependencies_pause_without_consuming_budget_or_reviews() {
             Some(FollowUpKind::IncompleteTodos)
         );
     }
-    assert_eq!(policy.decide(&state), Decision::default());
+    assert_eq!(
+        policy.decide(&state).notice,
+        Some(crate::unfinished_todo_notice(1))
+    );
     state.running_background_tasks = vec!["build".into()];
     state.long_session_review_due = true;
     for _ in 0..10 {
@@ -288,8 +291,10 @@ fn pokes_open_work_three_times_per_distinct_state() {
             Some(FollowUpKind::IncompleteTodos)
         );
     }
-    // Three attempts without progress exhaust the budget, without disabling it.
-    assert_eq!(policy.decide(&open), Decision::default());
+    // Exhaustion is reported once, but it does not disable auto-poke.
+    let stalled = policy.decide(&open);
+    assert!(stalled.follow_up.is_none());
+    assert_eq!(stalled.notice, Some(crate::unfinished_todo_notice(2)));
     assert_eq!(policy.decide(&open), Decision::default());
     assert!(policy.is_enabled());
     // Progress re-arms the poke.
@@ -314,7 +319,10 @@ fn incomplete_budget_resets_after_clear_and_explicit_cycle_reset() {
                 Some(FollowUpKind::IncompleteTodos)
             );
         }
-        assert_eq!(policy.decide(&open), Decision::default());
+        assert_eq!(
+            policy.decide(&open).notice,
+            Some(crate::unfinished_todo_notice(1))
+        );
         policy.decide(&clear);
     }
     for _ in 0..INCOMPLETE_TODO_MAX_ATTEMPTS {
@@ -323,7 +331,10 @@ fn incomplete_budget_resets_after_clear_and_explicit_cycle_reset() {
             Some(FollowUpKind::IncompleteTodos)
         );
     }
-    assert_eq!(policy.decide(&open), Decision::default());
+    assert_eq!(
+        policy.decide(&open).notice,
+        Some(crate::unfinished_todo_notice(1))
+    );
     policy.reset_cycle();
     assert_eq!(
         kind(&policy.decide(&open)),
