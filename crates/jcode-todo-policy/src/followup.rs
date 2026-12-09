@@ -205,6 +205,8 @@ pub struct FollowUpPolicy {
     #[serde(default)]
     last_ownership_work: Option<CanonicalTodoWork>,
     incomplete_budget: IncompleteTodoBudget,
+    #[serde(default)]
+    incomplete_stall_reported: bool,
     gate_digest_enabled: bool,
     gate_digest_delivered: bool,
 }
@@ -345,6 +347,7 @@ impl FollowUpPolicy {
             // Waiting is not resistance or completion. A completion wake will
             // re-enter the policy with fresh runtime facts and a fresh budget.
             self.incomplete_budget = IncompleteTodoBudget::default();
+            self.incomplete_stall_reported = false;
             return Decision::default();
         }
 
@@ -366,6 +369,7 @@ impl FollowUpPolicy {
 
         // Completing or removing the list ends the prior poke cycle.
         self.incomplete_budget = IncompleteTodoBudget::default();
+        self.incomplete_stall_reported = false;
         if todos.is_empty() && delivery_message.is_none() {
             // Stay armed: a todo-free turn must not disable poking for later
             // turns that do leave work open.
@@ -509,8 +513,15 @@ impl FollowUpPolicy {
         if !self.incomplete_budget.allow_follow_up(&todos) {
             // Stop after three automatic retries without progress. Keep the
             // configured enablement so changed work can start a fresh budget.
-            return Decision::default();
+            if std::mem::replace(&mut self.incomplete_stall_reported, true) {
+                return Decision::default();
+            }
+            return Decision {
+                notice: Some(crate::unfinished_todo_notice(todos.len())),
+                ..Decision::default()
+            };
         }
+        self.incomplete_stall_reported = false;
         // Open todos mean the model is iterating; gate exhaustion only trips
         // when the gate itself stops moving.
         self.gate_attempts = 0;
