@@ -380,18 +380,17 @@ pub(super) fn step_blocker_schema() -> Value {
 
 pub(super) fn validate_step_blockers(todos: &[TodoItem]) -> Result<()> {
     for todo in todos {
-        if let Some(blocker) = &todo.step_blocker {
-            if blocker.reason.trim().is_empty()
+        if let Some(blocker) = &todo.step_blocker
+            && (blocker.reason.trim().is_empty()
                 || blocker.verification_step == todo.id
                 || !todos
                     .iter()
-                    .any(|probe| probe.id == blocker.verification_step)
-            {
-                bail!(
-                    "step_blocker for {:?} requires a reason and a different existing verification step",
-                    todo.content
-                );
-            }
+                    .any(|probe| probe.id == blocker.verification_step))
+        {
+            bail!(
+                "step_blocker for {:?} requires a reason and a different existing verification step",
+                todo.content
+            );
         }
     }
     Ok(())
