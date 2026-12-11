@@ -18,6 +18,10 @@ impl App {
             || self.pending_automatic_failover_route.is_some()
             || self.pending_automatic_failover_request_id.is_some()
             || error.contains("Session is not runnable here")
+            // Serverless vault misses are not model failures: every model
+            // switch still routes through the same stale vault and fails
+            // identically, so a Ctrl+Y offer only loops.
+            || error.contains("selected account is missing from the cloud vault")
         {
             return false;
         }
@@ -36,7 +40,18 @@ impl App {
                 || failover_decision.should_mark_provider_unavailable()
                 || crate::provider::parse_failover_prompt_message(error).is_some(),
         };
-        let source_identity = Self::fallback_pool_identity(&current_api_method);
+        // Antigravity reports its official ACP transport as "acp", but its
+        // account pool identity is shared with the "https" routes on the same
+        // login. Without this, a quota-exhausted Antigravity source treated its
+        // own sibling models as a different account and failed over to them.
+        let source_identity = if current_api_method == "acp"
+            && jcode_provider_core::parse_provider_hint(&current_provider)
+                == Some(jcode_provider_core::ActiveProvider::Antigravity)
+        {
+            Self::fallback_pool_identity("https")
+        } else {
+            Self::fallback_pool_identity(&current_api_method)
+        };
         if !self.is_remote
             && failover_decision.should_mark_provider_unavailable()
             && let Some((key, _)) = source_identity.as_ref()

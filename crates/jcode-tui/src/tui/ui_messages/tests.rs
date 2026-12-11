@@ -413,10 +413,13 @@ fn successful_reload_notice_hides_internal_directive() {
             assert_eq!(lines.len(), 1);
             assert!(lines[0].width() <= width as usize);
             if width >= 80 {
-                assert_eq!(
-                    extract_line_text(&lines[0]).trim(),
+                let text = extract_line_text(&lines[0]);
+                let expected = if content.contains("Build: ") {
+                    "Reload complete. Resuming your task. Build old → new"
+                } else {
                     "Reload complete. Resuming your task."
-                );
+                };
+                assert_eq!(text.trim(), expected);
             }
         }
         assert_eq!(msg.content, content);
@@ -3563,3 +3566,33 @@ mod additional_pinned_dependency_label_uses_available_width_and_palette;
 
 #[path = "tests_tool_output_visibility.rs"]
 mod tool_output_visibility;
+
+#[test]
+fn single_line_notice_colors_token_cost_by_severity() {
+    let msg = DisplayMessage::system("573 new MCP tools available via mcp (agentcard) · ~3.2k tok")
+        .with_title("Context notification");
+    let lines = render_system_message(&msg, 120, crate::config::DiffDisplayMode::Off);
+    let token_span = lines[0]
+        .spans
+        .iter()
+        .find(|span| span.content.as_ref() == "~3.2k tok")
+        .expect("token span");
+    assert_eq!(token_span.style.fg, Some(token_cost_color(3_200)));
+    assert_ne!(token_cost_color(3_200), token_cost_color(100));
+}
+
+#[test]
+fn late_mcp_announcement_renders_as_grouped_card() {
+    let msg = DisplayMessage::system(
+        "<system-reminder>\nNew MCP tools are available. Not in your tool list: mcp action=search (query: name) for the schema, then mcp action=call.\n- mcp__agentcard__add_funds\n- mcp__agentcard__buy\n... and 565 more; use mcp action=search to find them.\n</system-reminder>",
+    );
+    let lines = render_system_message(&msg, 80, crate::config::DiffDisplayMode::Off);
+    let text: Vec<String> = lines.iter().map(extract_line_text).collect();
+    assert_eq!(lines.len(), 2, "got: {text:?}");
+    assert!(text[0].contains("567 new MCP tools"), "got: {text:?}");
+    assert!(
+        text[1].contains("agentcard add_funds, buy +565 more"),
+        "got: {text:?}"
+    );
+    assert!(!text.join("\n").contains("system-reminder"));
+}

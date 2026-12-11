@@ -12,10 +12,11 @@
 
 use crate::{
     ConfidenceState, GateObservation, TODO_FINAL_RESPONSE_CONTINUATION_MESSAGE,
-    TODO_LONG_SESSION_REVIEW_MESSAGE, TodoGoal, TodoItem, TodoPlan, build_actionable_poke_message,
-    build_todo_confidence_spike_continuation_message, build_todo_ownership_continuation_message,
-    completed_groups_have_sufficient_delivery, completion_confidence_passes, spike_completed_todos,
-    todo_status_is_cancelled, todo_status_is_completed,
+    TODO_LONG_SESSION_REVIEW_MESSAGE, TodoGoal, TodoItem, TodoPlan,
+    build_actionable_poke_message_with_notes, build_todo_confidence_spike_continuation_message,
+    build_todo_ownership_continuation_message, completed_groups_have_sufficient_delivery,
+    completion_confidence_passes, spike_completed_todos, todo_status_is_cancelled,
+    todo_status_is_completed,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,18 +25,54 @@ use serde::{Deserialize, Serialize};
 pub const MAX_GATE_ATTEMPTS: u8 = 5;
 
 /// Automatic incomplete-todo follow-ups allowed for one unchanged open state.
-pub const INCOMPLETE_TODO_MAX_ATTEMPTS: u8 = 3;
+pub const INCOMPLETE_TODO_MAX_ATTEMPTS: u8 = 10;
+
+/// Visible only for pokes that consume the unchanged-work retry budget.
+pub fn incomplete_poke_notice(count: usize, attempts_used: u8) -> String {
+    let countdown = retry_countdown(attempts_used);
+    format!(
+        "👉 {count} incomplete todo{}. {countdown} /poke off to stop.",
+        if count == 1 { "" } else { "s" }
+    )
+}
+
+fn retry_countdown(attempts_used: u8) -> String {
+    let left = INCOMPLETE_TODO_MAX_ATTEMPTS.saturating_sub(attempts_used);
+    format!(
+        "Auto-poke {attempts_used}/{INCOMPLETE_TODO_MAX_ATTEMPTS}: {left} left if todos stay unchanged."
+    )
+}
+
+fn lenient_fingerprint<'de, D>(deserializer: D) -> Result<Option<Vec<(String, String)>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or(None))
+}
 
 /// Shared retry budget for clients that handle their own turn-end loop.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IncompleteTodoBudget {
-    fingerprint: Option<Vec<TodoItem>>,
+    /// Legacy shapes (e.g. full `TodoItem` objects from older builds) decode
+    /// as `None`, which only resets the retry budget instead of failing the
+    /// whole persisted loop state.
+    #[serde(default, deserialize_with = "lenient_fingerprint")]
+    fingerprint: Option<Vec<(String, String)>>,
     attempts: u8,
     #[serde(default)]
     recovery_attempted: bool,
 }
 
 impl IncompleteTodoBudget {
+    pub fn countdown(&self) -> String {
+        retry_countdown(self.attempts)
+    }
+
+    pub fn attempts_used(&self) -> u8 {
+        self.attempts
+    }
+
     /// Consume an incomplete follow-up attempt. Completed/empty lists clear
     /// the cycle and return true so unrelated completion gates can proceed.
     pub fn allow_follow_up(&mut self, todos: &[TodoItem]) -> bool {
@@ -47,8 +84,13 @@ impl IncompleteTodoBudget {
             *self = Self::default();
             return true;
         }
-        // Compare the actual policy inputs instead of fallible JSON serialization.
-        let fingerprint: Vec<TodoItem> = incomplete.into_iter().cloned().collect();
+        // Only real progress (a status change, or a todo added or finished)
+        // earns fresh attempts. Rewording, details, or lane moves do not, so
+        // a turn of pure todo edits cannot keep the poke cycle alive forever.
+        let fingerprint: Vec<(String, String)> = incomplete
+            .into_iter()
+            .map(|todo| (todo.content.clone(), todo.status.clone()))
+            .collect();
         if self.fingerprint.as_ref() != Some(&fingerprint) {
             self.fingerprint = Some(fingerprint);
             self.attempts = 0;
@@ -84,6 +126,9 @@ pub struct TodoSnapshot {
     /// Assigned worker sessions confirmed to have a live turn, never the root itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub running_workers: Vec<String>,
+    /// Recent sync-wait sample measured by the runtime, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_wait: Option<crate::sync_wait::SyncWaitSample>,
 }
 
 /// A dependency blocks a todo only while the referenced task is running.
@@ -184,6 +229,13 @@ impl Decision {
                 message,
                 notice: notice.into(),
             }),
+            ..Self::default()
+        }
+    }
+
+    fn skipped(reason: impl std::fmt::Display) -> Self {
+        Self {
+            notice: Some(format!("Auto-poke skipped: {reason}")),
             ..Self::default()
         }
     }
@@ -422,6 +474,9 @@ impl FollowUpPolicy {
         if self.default_on && todos.iter().any(is_incomplete_todo) {
             self.armed = true;
         }
+        if !self.armed && todos.iter().any(is_incomplete_todo) {
+            return Decision::skipped("auto-poke is off. Use /poke on to enable it.");
+        }
         if !self.armed {
             return Decision::default();
         }
@@ -458,6 +513,40 @@ impl FollowUpPolicy {
             // re-enter the policy with fresh runtime facts and a fresh budget.
             self.incomplete_budget = IncompleteTodoBudget::default();
             self.incomplete_stall_reported = false;
+            if !has_execution_plan(snapshot) {
+                let blockers = incomplete
+                    .iter()
+                    .filter_map(|todo| {
+                        let reason = if let Some(auth) = todo
+                            .requires_user_auth
+                            .as_ref()
+                            .filter(|_| todo_requires_user_auth(todo))
+                        {
+                            format!("needs your authorization: {}", auth.reason.trim())
+                        } else if let Some(reason) = todo_cannot_complete_reason(todo, goals) {
+                            format!("goal cannot be completed: {reason}")
+                        } else if let Some(blocker) = unresolved_step_blocker(todo, todos) {
+                            blocker.reason.clone()
+                        } else if let Some(worker) = todo
+                            .assigned_to
+                            .as_ref()
+                            .filter(|id| snapshot.running_workers.contains(id))
+                        {
+                            format!("worker {worker} is running")
+                        } else if let Some(task) = todo
+                            .waiting_on
+                            .iter()
+                            .find(|id| snapshot.running_background_tasks.contains(id))
+                        {
+                            format!("waiting for running task {task}")
+                        } else {
+                            return None;
+                        };
+                        Some(format!("{}: {reason}", todo.content))
+                    })
+                    .collect::<Vec<_>>();
+                return Decision::skipped(blockers.join(". "));
+            }
             return self.report_plan_blocker(snapshot);
         }
 
@@ -475,7 +564,14 @@ impl FollowUpPolicy {
 
         if !actionable.is_empty() {
             self.reported_plan_blocker = None;
-            return self.poke_incomplete(&actionable, has_execution_plan(snapshot));
+            // Balance is judged on the whole plan, not just the actionable subset.
+            let balance = crate::throughput::imbalance_nudge(&snapshot.todos);
+            let sync = snapshot
+                .sync_wait
+                .as_ref()
+                .and_then(|sample| crate::sync_wait::sync_wait_nudge(sample, balance.is_some()));
+            let notes: Vec<String> = balance.into_iter().chain(sync).collect();
+            return self.poke_incomplete(&actionable, has_execution_plan(snapshot), notes);
         }
 
         // Completing or removing the list ends the prior poke cycle.
@@ -533,7 +629,12 @@ impl FollowUpPolicy {
         if ownership_needs_followup && self.last_ownership_fingerprint == ownership_fingerprint {
             // Already asked about this exact gap: keep the honest assessment
             // and stop rather than buy a turn that repeats the final answer.
-            return Decision::default().with_effects(effects);
+            return if incomplete.is_empty() {
+                Decision::default()
+            } else {
+                Decision::skipped("the delivery gap is unchanged after the previous reminder.")
+            }
+            .with_effects(effects);
         }
         if ownership_needs_followup && gate_budget_left {
             self.last_ownership_fingerprint = ownership_fingerprint;
@@ -623,7 +724,7 @@ impl FollowUpPolicy {
             return self.report_plan_blocker(snapshot);
         }
         self.reported_plan_blocker = None;
-        let mut decision = self.poke_incomplete(&ready, true);
+        let mut decision = self.poke_incomplete(&ready, true, Vec::new());
         if let Some(followup) = &mut decision.follow_up {
             if followup.kind == FollowUpKind::IncompleteTodos {
                 followup.notice = format!("Resuming saved plan: {}", ready[0].content);
@@ -653,7 +754,12 @@ impl FollowUpPolicy {
         }
     }
 
-    fn poke_incomplete(&mut self, incomplete: &[&TodoItem], recover: bool) -> Decision {
+    fn poke_incomplete(
+        &mut self,
+        incomplete: &[&TodoItem],
+        recover: bool,
+        mut notes: Vec<String>,
+    ) -> Decision {
         self.final_response_requested = false;
         // Open work begins a new completion cycle.
         self.gate_digest_delivered = false;
@@ -661,20 +767,19 @@ impl FollowUpPolicy {
         self.last_ownership_fingerprint = None;
         self.last_ownership_work = None;
         let todos: Vec<_> = incomplete.iter().map(|todo| (*todo).clone()).collect();
-        let mut message = build_actionable_poke_message(&todos);
         if recover {
-            message.push_str("\nContinue the saved plan now: perform the next available step, not a progress report. Keep unfinished steps open and verify the requested outcome before reporting completion. If no independent step remains and you need user intervention, record the exact blocker and required action without marking the task done.");
+            notes.push("Continue the saved plan now: perform the next available step, not a progress report. Keep unfinished steps open and verify the requested outcome before reporting completion. If no independent step remains and you need user intervention, record the exact blocker and required action without marking the task done.".into());
         }
+        let message = build_actionable_poke_message_with_notes(&todos, &notes);
         if !self.incomplete_budget.allow_follow_up(&todos) {
             // Escalate once per unchanged plan, even when it stalled before
             // this daemon upgrade. The persisted budget prevents reload loops.
             if recover && !std::mem::replace(&mut self.incomplete_budget.recovery_attempted, true) {
                 self.incomplete_stall_reported = false;
+                notes.push("Recovery mode: ordinary continuation stalled. Inspect the last attempt and its tool results to identify why the next step did not advance. Choose a materially different, authorized approach and execute its first verifiable action now. Do not retry the same operation or just describe the alternative. Keep the saved plan. Update it only with demonstrated progress or a verified blocker. If a user action is genuinely required, report the exact action and the evidence, using requires_user_auth for login or cannot_complete on the affected goal for other verified blockers. Do not claim completion without evidence.".into());
                 return Decision::send(
                     FollowUpKind::DiagnoseStalledPlan,
-                    format!(
-                        "{message}\n\nRecovery mode: ordinary continuation stalled. Inspect the last attempt and its tool results to identify why the next step did not advance. Choose a materially different, authorized approach and execute its first verifiable action now. Do not retry the same operation or just describe the alternative. Keep the saved plan. Update it only with demonstrated progress or a verified blocker. If a user action is genuinely required, report the exact action and the evidence, using requires_user_auth for login or cannot_complete on the affected goal for other verified blockers. Do not claim completion without evidence."
-                    ),
+                    build_actionable_poke_message_with_notes(&todos, &notes),
                     "Plan stalled. Diagnosing the cause and trying a different approach.",
                 );
             }
@@ -701,10 +806,7 @@ impl FollowUpPolicy {
         Decision::send(
             FollowUpKind::IncompleteTodos,
             message,
-            format!(
-                "👉 {count} incomplete todo{}. We poked it for you. /poke off to stop.",
-                if count == 1 { "" } else { "s" }
-            ),
+            incomplete_poke_notice(count, self.incomplete_budget.attempts),
         )
     }
 }

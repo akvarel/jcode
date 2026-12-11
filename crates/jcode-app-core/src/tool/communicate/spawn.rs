@@ -12,15 +12,15 @@ pub(super) async fn execute(params: &CommunicateInput, ctx: &ToolContext) -> Res
     let prompt = params.spawn_initial_message();
     let (lane_id, seeded_count) = if params.standalone {
         anyhow::ensure!(
-            params.phase.is_none(),
-            "Standalone spawn cannot select a plan phase"
+            params.phase.is_none() && params.tasks.is_none(),
+            "Standalone spawn cannot select a plan phase or seed lane tasks"
         );
         anyhow::ensure!(prompt.is_some(), "Standalone spawn requires a prompt");
         (None, 0)
     } else {
         let todos = crate::todo::load_todos(&ctx.session_id)?;
         let title = derive_swarm_task_label(&label).unwrap_or_else(|| label.clone());
-        let (updated, lane_id) = crate::todo::stages::ensure_spawn_lane(
+        let (updated, lane_id) = crate::todo::stages::ensure_spawn_lane_with_tasks(
             &todos,
             &label,
             params.phase,
@@ -33,6 +33,7 @@ pub(super) async fn execute(params: &CommunicateInput, ctx: &ToolContext) -> Res
                 }
                 format!("lane-{n}")
             },
+            params.tasks.as_deref().map_or(&[], |tasks| tasks),
         );
         if updated != todos {
             crate::todo::save_todos(&ctx.session_id, &updated)?;
