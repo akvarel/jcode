@@ -725,10 +725,10 @@ impl FollowUpPolicy {
         }
         self.reported_plan_blocker = None;
         let mut decision = self.poke_incomplete(&ready, true, Vec::new());
-        if let Some(followup) = &mut decision.follow_up {
-            if followup.kind == FollowUpKind::IncompleteTodos {
-                followup.notice = format!("Resuming saved plan: {}", ready[0].content);
-            }
+        if let Some(followup) = &mut decision.follow_up
+            && followup.kind == FollowUpKind::IncompleteTodos
+        {
+            followup.notice = format!("Resuming saved plan: {}", ready[0].content);
         }
         decision
     }
