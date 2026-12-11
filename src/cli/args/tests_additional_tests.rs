@@ -60,6 +60,10 @@ fn cloud_lifecycle_commands_parse_their_contracts() {
 
 #[test]
 fn run_accepts_an_optional_coordinator_plan_reference() {
+    on_cli_parser_stack(check_run_accepts_an_optional_coordinator_plan_reference);
+}
+
+fn check_run_accepts_an_optional_coordinator_plan_reference() {
     let args = Args::try_parse_from([
         "jcode",
         "run",
@@ -77,6 +81,10 @@ fn run_accepts_an_optional_coordinator_plan_reference() {
 
 #[test]
 fn version_subcommand_parses() {
+    on_cli_parser_stack(check_version_subcommand_parses);
+}
+
+fn check_version_subcommand_parses() {
     let args = Args::try_parse_from(["jcode", "version", "--json"]).unwrap();
     match args.command {
         Some(Command::Version { json }) => assert!(json),
