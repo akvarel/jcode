@@ -1025,15 +1025,6 @@ fn check_run_ndjson_subcommand() {
 }
 
 #[test]
-fn version_subcommand_parses() {
-    let args = Args::try_parse_from(["jcode", "version", "--json"]).unwrap();
-    match args.command {
-        Some(Command::Version { json }) => assert!(json),
-        other => panic!("unexpected command: {:?}", other),
-    }
-}
-
-#[test]
 fn usage_subcommand_parses() {
     let args = Args::try_parse_from(["jcode", "usage", "--json"]).unwrap();
     match args.command {

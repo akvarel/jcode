@@ -74,3 +74,12 @@ fn run_accepts_an_optional_coordinator_plan_reference() {
         matches!(args.command, Some(Command::Run { plan_ref: Some(reference), effort: Some(effort), message, .. }) if reference == "session_1/lane:2:api" && effort == "high" && message == "Verify API")
     );
 }
+
+#[test]
+fn version_subcommand_parses() {
+    let args = Args::try_parse_from(["jcode", "version", "--json"]).unwrap();
+    match args.command {
+        Some(Command::Version { json }) => assert!(json),
+        other => panic!("unexpected command: {:?}", other),
+    }
+}
