@@ -624,6 +624,7 @@ pub(super) async fn run_headless_command(
     args: &Args,
     message: &str,
     plan_ref: Option<&str>,
+    effort: Option<&str>,
     json: bool,
     ndjson: bool,
 ) -> Result<()> {
@@ -643,6 +644,7 @@ pub(super) async fn run_headless_command(
         &args.provider,
         args.model.as_deref(),
         args.resume.as_deref(),
+        effort,
         &message,
         json,
         ndjson,

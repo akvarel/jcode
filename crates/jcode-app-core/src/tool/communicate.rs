@@ -543,6 +543,9 @@ struct CommunicateInput {
     initial_message: Option<String>,
     #[serde(default)]
     prompt: Option<String>,
+    /// Spawn: ordered todos to seed into the worker's lane.
+    #[serde(default)]
+    tasks: Option<Vec<String>>,
     #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
@@ -714,6 +717,11 @@ impl Tool for CommunicateTool {
                 "prompt": {
                     "type": "string",
                     "description": "Extra spawn context, not lane tasks."
+                },
+                "tasks": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Spawn: ordered todos seeded into the lane. Give each worker a multi-item lane, not one tiny task."
                 },
                 "limit": {
                     "type": "integer",
