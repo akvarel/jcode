@@ -1200,7 +1200,7 @@ impl Tool for TodoTool {
                             },
                             "cannot_complete": {
                                 "type": "string",
-                                "description": "Why this goal is genuinely impossible; stops work on its todos. Not for failures you can retry or work around. Empty string clears."
+                                "description": "Why this goal is genuinely impossible; stops work on its todos. Not for failures you can retry or work around. Saved plans require fresh stop evidence. Empty string clears."
                             }
                         }
                     }
@@ -1337,7 +1337,34 @@ impl Tool for TodoTool {
             (|| {
                 let stored_goals = load_goals(&ctx.session_id).unwrap_or_default();
                 let stored_plan = load_plan(&ctx.session_id).unwrap_or_default();
-                let incoming_goals = params.goals;
+                let plan = merge_plan(&stored_plan, params.plan);
+                let mut incoming_goals = params.goals;
+                let mut diagnostic_nudges = Vec::new();
+                if plan
+                    .user_intention
+                    .as_deref()
+                    .is_some_and(|intent| !intent.trim().is_empty())
+                {
+                    for goal in incoming_goals.iter_mut().flatten() {
+                        if goal
+                            .cannot_complete
+                            .as_deref()
+                            .is_some_and(|reason| !reason.trim().is_empty())
+                            && !(goal.iteration_maturity.is_some_and(|maturity| {
+                                matches!(
+                                    maturity.as_str(),
+                                    "constraints_exhausted" | "budget_exhausted"
+                                )
+                            }) && goal
+                                .stopping_evidence
+                                .as_deref()
+                                .is_some_and(|evidence| !evidence.trim().is_empty()))
+                        {
+                            goal.cannot_complete = None;
+                            diagnostic_nudges.push("Goal stop not recorded. Execute the next distinct, authorized diagnostic step now. A failed operation is not evidence that no safe alternative remains. To stop, record the specific external dependency or exhausted budget and supporting stopping_evidence.".into());
+                        }
+                    }
+                }
                 let ignored_goals =
                     ignored_goal_groups_note(incoming_goals.as_deref().unwrap_or_default(), &todos);
                 let mut goals = prune_orphaned_goals(
@@ -1350,10 +1377,10 @@ impl Tool for TodoTool {
                     &previous,
                     &todos,
                 );
-                let plan = merge_plan(&stored_plan, params.plan);
                 let (observations, mut nudges) =
                     record_reframe_observations(&plan, &goals, &todos, &previous);
                 nudges.extend(ignored_goals);
+                nudges.extend(diagnostic_nudges);
                 nudges.extend(crate::todo::throughput::imbalance_nudge_on_write(
                     &previous, &todos,
                 ));

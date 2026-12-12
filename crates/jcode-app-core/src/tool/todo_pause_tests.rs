@@ -407,3 +407,61 @@ async fn legacy_goal_stop_can_be_replaced_by_named_verification_dependency() {
         Some(crate::todo::DeliveryState::Undelivered)
     );
 }
+
+#[tokio::test]
+async fn unexplained_http_failures_keep_saved_diagnostics_actionable() {
+    use crate::todo::followup::{FollowUpPolicy, TodoSnapshot};
+    let _lock = crate::storage::lock_test_env();
+    let _home = HomeGuard(jcode_env::var_os("JCODE_HOME"));
+    let dir = tempfile::tempdir().unwrap();
+    crate::env::set_var("JCODE_HOME", dir.path());
+    let tool = TodoTool::new();
+    let output = tool.execute(json!({
+        "plan":{"user_intention":"Verify DEV dispatch","understands_user_intent":"clear"},
+        "add":[item(json!({}))],
+        "goals":[{"group":"release","delivery_state":"undelivered","cannot_complete":"Analyze returned 503 and service HEAD returned 403"}]
+    }), context()).await.unwrap();
+    assert!(
+        output
+            .output
+            .contains("next distinct, authorized diagnostic step")
+    );
+    let snapshot = || TodoSnapshot {
+        todos: load_todos(SESSION).unwrap(),
+        goals: load_goals(SESSION).unwrap(),
+        plan: load_plan(SESSION).unwrap(),
+        ..Default::default()
+    };
+    assert!(
+        FollowUpPolicy::new(true)
+            .resume_idle_plan(&snapshot())
+            .follow_up
+            .is_some()
+    );
+    for (maturity, evidence) in [
+        (
+            "constraints_exhausted",
+            "Access audit confirmed token revocation; no authorized replacement exists",
+        ),
+        (
+            "budget_exhausted",
+            "The three authorized diagnostic attempts were used",
+        ),
+    ] {
+        tool.execute(
+            json!({"goals":[{"group":"release","delivery_state":"undelivered","cannot_complete":evidence,
+            "iteration_maturity":maturity,"stopping_evidence":evidence}]}),
+            context(),
+        )
+        .await
+        .unwrap();
+        let saved = snapshot();
+        assert_eq!(saved.goals[0].cannot_complete.as_deref(), Some(evidence));
+        assert!(
+            FollowUpPolicy::new(true)
+                .resume_idle_plan(&saved)
+                .follow_up
+                .is_none()
+        );
+    }
+}
