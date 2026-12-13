@@ -728,9 +728,7 @@ use todo_telemetry::*;
 
 #[path = "todo_goals.rs"]
 mod todo_goals;
-use todo_goals::{
-    clear_resumed_goal_cannot_complete, ignored_goal_groups_note, merge_goals, prune_orphaned_goals,
-};
+use todo_goals::{clear_resumed_goal_cannot_complete, merge_goals, prune_orphaned_goals};
 
 fn changed_goal_fields(before: Option<&TodoGoal>, after: Option<&TodoGoal>) -> Vec<TodoGoalField> {
     let mut fields = Vec::new();
@@ -1339,34 +1337,8 @@ impl Tool for TodoTool {
                 let stored_plan = load_plan(&ctx.session_id).unwrap_or_default();
                 let plan = merge_plan(&stored_plan, params.plan);
                 let mut incoming_goals = params.goals;
-                let mut diagnostic_nudges = Vec::new();
-                if plan
-                    .user_intention
-                    .as_deref()
-                    .is_some_and(|intent| !intent.trim().is_empty())
-                {
-                    for goal in incoming_goals.iter_mut().flatten() {
-                        if goal
-                            .cannot_complete
-                            .as_deref()
-                            .is_some_and(|reason| !reason.trim().is_empty())
-                            && !(goal.iteration_maturity.is_some_and(|maturity| {
-                                matches!(
-                                    maturity.as_str(),
-                                    "constraints_exhausted" | "budget_exhausted"
-                                )
-                            }) && goal
-                                .stopping_evidence
-                                .as_deref()
-                                .is_some_and(|evidence| !evidence.trim().is_empty()))
-                        {
-                            goal.cannot_complete = None;
-                            diagnostic_nudges.push("Goal stop not recorded. Execute the next distinct, authorized diagnostic step now. A failed operation is not evidence that no safe alternative remains. To stop, record the specific external dependency or exhausted budget and supporting stopping_evidence.".into());
-                        }
-                    }
-                }
-                let ignored_goals =
-                    ignored_goal_groups_note(incoming_goals.as_deref().unwrap_or_default(), &todos);
+                let goal_nudges =
+                    todo_goals::goal_update_nudges(&plan, incoming_goals.as_deref_mut(), &todos);
                 let mut goals = prune_orphaned_goals(
                     merge_goals(&stored_goals, incoming_goals.clone()),
                     &todos,
@@ -1379,8 +1351,7 @@ impl Tool for TodoTool {
                 );
                 let (observations, mut nudges) =
                     record_reframe_observations(&plan, &goals, &todos, &previous);
-                nudges.extend(ignored_goals);
-                nudges.extend(diagnostic_nudges);
+                nudges.extend(goal_nudges);
                 nudges.extend(crate::todo::throughput::imbalance_nudge_on_write(
                     &previous, &todos,
                 ));

@@ -236,3 +236,42 @@ pub(super) fn ignored_goal_groups_note(
         live.join(", ")
     ))
 }
+
+pub(super) fn goal_update_nudges(
+    plan: &TodoPlan,
+    mut incoming_goals: Option<&mut [TodoGoal]>,
+    todos: &[TodoItem],
+) -> Vec<String> {
+    let mut diagnostic_nudges = Vec::new();
+    if plan
+        .user_intention
+        .as_deref()
+        .is_some_and(|intent| !intent.trim().is_empty())
+    {
+        for goal in incoming_goals.as_deref_mut().into_iter().flatten() {
+            if goal
+                .cannot_complete
+                .as_deref()
+                .is_some_and(|reason| !reason.trim().is_empty())
+                && !(goal.iteration_maturity.is_some_and(|maturity| {
+                    matches!(
+                        maturity.as_str(),
+                        "constraints_exhausted" | "budget_exhausted"
+                    )
+                }) && goal
+                    .stopping_evidence
+                    .as_deref()
+                    .is_some_and(|evidence| !evidence.trim().is_empty()))
+            {
+                goal.cannot_complete = None;
+                diagnostic_nudges.push("Goal stop not recorded. Execute the next distinct, authorized diagnostic step now. A failed operation is not evidence that no safe alternative remains. To stop, record the specific external dependency or exhausted budget and supporting stopping_evidence.".into());
+            }
+        }
+    }
+    let mut nudges: Vec<_> =
+        ignored_goal_groups_note(incoming_goals.as_deref().unwrap_or(&[]), todos)
+            .into_iter()
+            .collect();
+    nudges.extend(diagnostic_nudges);
+    nudges
+}

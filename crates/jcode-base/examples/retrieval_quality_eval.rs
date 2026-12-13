@@ -55,7 +55,7 @@ const CASES: &[GoldenCase] = &[
     },
 ];
 
-fn graphify_output(task: &str) -> String {
+fn graphify_output(task: &str) -> anyhow::Result<String> {
     let mut merged = String::new();
     for query in graphify_query_variants(task) {
         let mut command = Command::new("graphify");
@@ -63,8 +63,8 @@ fn graphify_output(task: &str) -> String {
         if graphify_call_intent(task) {
             command.args(["--context-filter", "call"]);
         }
-        let output = command.output().expect("graphify must be installed");
-        assert!(
+        let output = command.output()?;
+        anyhow::ensure!(
             output.status.success(),
             "graphify query failed: {}",
             String::from_utf8_lossy(&output.stderr)
@@ -72,13 +72,13 @@ fn graphify_output(task: &str) -> String {
         merged.push_str(&String::from_utf8_lossy(&output.stdout));
         merged.push('\n');
     }
-    merged
+    Ok(merged)
 }
 
-fn main() {
+fn main() -> anyhow::Result<()> {
     let mut reports = Vec::new();
     for case in CASES {
-        let raw = graphify_output(case.task);
+        let raw = graphify_output(case.task)?;
         let compiled = compile_graphify_context(case.task, &raw, 1_200, 24);
         let top_five = compiled
             .items
@@ -121,7 +121,8 @@ fn main() {
             / count,
         cases: reports,
     };
-    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
 }
 
 fn normalize(name: &str) -> String {

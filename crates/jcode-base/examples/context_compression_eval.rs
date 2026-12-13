@@ -20,26 +20,19 @@ struct Metrics {
     compression_version: &'static str,
 }
 
-fn main() {
+fn main() -> anyhow::Result<()> {
     let task = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
     let task = if task.trim().is_empty() {
         "messages_for_provider context compaction".to_string()
     } else {
         task
     };
-    let budget = std::env::var("JCODE_CONTEXT_GRAPH_TOKEN_BUDGET")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(1_200);
-    let max_items = std::env::var("JCODE_CONTEXT_MAX_GRAPH_ITEMS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(24);
+    let budget = read_limit("JCODE_CONTEXT_GRAPH_TOKEN_BUDGET", 1_200)?;
+    let max_items = read_limit("JCODE_CONTEXT_MAX_GRAPH_ITEMS", 24)?;
 
     let output = Command::new("graphify")
         .args(["query", &task, "--format", "compact"])
-        .output()
-        .expect("graphify must be installed and available on PATH");
+        .output()?;
     if !output.status.success() {
         eprintln!(
             "graphify query failed: {}",
@@ -79,5 +72,14 @@ fn main() {
         root_nodes_preserved: compiled.root_nodes.len(),
     };
 
-    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn read_limit(name: &str, fallback: usize) -> anyhow::Result<usize> {
+    match std::env::var(name) {
+        Ok(value) => Ok(value.parse()?),
+        Err(std::env::VarError::NotPresent) => Ok(fallback),
+        Err(error) => Err(error.into()),
+    }
 }

@@ -90,8 +90,8 @@ pub fn compile_graphify_context(
         let identity = format!(
             "{}\u{1f}{}\u{1f}{}",
             node.name,
-            node.source.as_deref().unwrap_or_default(),
-            node.location.as_deref().unwrap_or_default()
+            node.source.as_deref().unwrap_or(""),
+            node.location.as_deref().unwrap_or("")
         );
         if !seen.insert(identity.clone()) {
             deduplicated_items += 1;
@@ -99,7 +99,8 @@ pub fn compile_graphify_context(
         }
 
         let item = compiled_item(task, node, &identity);
-        let item_tokens = estimate_tokens(&serde_json::to_string(&item).unwrap_or_default());
+        let item_tokens =
+            serde_json::to_string(&item).map_or(usize::MAX, |json| estimate_tokens(&json));
         if items.len() >= effective_max
             || (!items.is_empty() && estimated_tokens.saturating_add(item_tokens) > budget_tokens)
         {
@@ -137,7 +138,7 @@ pub fn compile_graphify_context(
             .saturating_sub(deduplicated_items)
             .saturating_sub(compiled.items.len());
         compiled.estimated_tokens =
-            estimate_tokens(&serde_json::to_string(&compiled).unwrap_or_default());
+            serde_json::to_string(&compiled).map_or(usize::MAX, |json| estimate_tokens(&json));
         if compiled.estimated_tokens <= budget_tokens || compiled.items.len() <= 1 {
             break;
         }
@@ -310,16 +311,8 @@ fn parse_node(line: &str, ordinal: usize) -> Option<ParsedNode> {
 
 fn score_node(task: &str, node: &ParsedNode) -> i64 {
     let name_lower = node.name.to_ascii_lowercase();
-    let source_lower = node
-        .source
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let community_lower = node
-        .community
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let source_lower = node.source.as_deref().unwrap_or("").to_ascii_lowercase();
+    let community_lower = node.community.as_deref().unwrap_or("").to_ascii_lowercase();
     let tokens = meaningful_query_tokens(task);
     let call_intent = has_call_path_intent(task);
 
