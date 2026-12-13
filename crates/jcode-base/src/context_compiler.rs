@@ -446,10 +446,10 @@ fn symbol_hints(task: &str) -> Vec<&'static str> {
 
 fn query_stem(token: &str) -> String {
     for suffix in ["ization", "ation", "ment", "ing", "ion", "ed", "s"] {
-        if token.len() > suffix.len() + 4 {
-            if let Some(stem) = token.strip_suffix(suffix) {
-                return stem.to_string();
-            }
+        if token.len() > suffix.len() + 4
+            && let Some(stem) = token.strip_suffix(suffix)
+        {
+            return stem.to_string();
         }
     }
     token.to_string()
