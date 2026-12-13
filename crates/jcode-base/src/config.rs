@@ -563,6 +563,33 @@ mod cloud_config_tests {
     }
 }
 
+/// Optional compilation of retrieved Graphify context before memory injection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextCompressionConfig {
+    pub mode: ContextCompressionMode,
+    pub graph_token_budget: usize,
+    pub max_graph_items: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextCompressionMode {
+    #[default]
+    Off,
+    GraphCompact,
+}
+
+impl Default for ContextCompressionConfig {
+    fn default() -> Self {
+        Self {
+            mode: ContextCompressionMode::Off,
+            graph_token_budget: 1200,
+            max_graph_items: 24,
+        }
+    }
+}
+
 /// Main configuration struct
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -616,6 +643,8 @@ pub struct Config {
 
     /// Agent-specific model defaults
     pub agents: AgentsConfig,
+
+    pub context_compression: ContextCompressionConfig,
 
     /// Terminal window/pane spawning configuration
     pub terminal: TerminalConfig,

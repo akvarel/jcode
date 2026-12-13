@@ -201,7 +201,9 @@ pub async fn enrich_context(context: &str) -> Vec<MemoryEntry> {
     let cfg = config();
     let mut all: Vec<MemoryEntry> = Vec::new();
 
-    if cfg.agents.memory_graphify_enabled {
+    if cfg.agents.memory_graphify_enabled
+        || cfg.context_compression.mode == crate::config::ContextCompressionMode::GraphCompact
+    {
         let mut res = enrichment_or_empty("graphify", query_graphify(context).await);
         all.append(&mut entries_from_enrichments(
             &mut res,
@@ -250,18 +252,21 @@ const GRAPHIFY_LIMITS: EnrichmentLimits = EnrichmentLimits {
 async fn query_graphify(query_text: &str) -> Result<Vec<ExternalEnrichment>> {
     let truncated = truncate_graphify_query(query_text, 240);
 
-    let output = tokio::time::timeout(
-        GRAPHIFY_LIMITS.timeout,
-        tokio::process::Command::new("graphify")
-            .arg("query")
-            .arg(truncated)
-            .arg("--budget")
-            .arg("1200")
-            .output(),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("graphify query timed out after 15s"))?
-    .map_err(|e| anyhow::anyhow!("failed to run graphify: {e}"))?;
+    let settings = &config().context_compression;
+    let compact = settings.mode == crate::config::ContextCompressionMode::GraphCompact;
+    let mut command = tokio::process::Command::new("graphify");
+    command
+        .arg("query")
+        .arg(truncated)
+        .arg("--budget")
+        .arg("1200");
+    if compact {
+        command.args(["--format", "compact"]);
+    }
+    let output = tokio::time::timeout(GRAPHIFY_LIMITS.timeout, command.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("graphify query timed out after 15s"))?
+        .map_err(|e| anyhow::anyhow!("failed to run graphify: {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -270,6 +275,24 @@ async fn query_graphify(query_text: &str) -> Result<Vec<ExternalEnrichment>> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    if compact {
+        let compiled = crate::context_compiler::compile_graphify_context(
+            truncated,
+            &stdout,
+            settings
+                .graph_token_budget
+                .min(crate::context_compiler::estimate_tokens(&stdout)),
+            settings.max_graph_items,
+        );
+        if !compiled.items.is_empty() {
+            return Ok(vec![ExternalEnrichment {
+                content: compiled.to_prompt_json(),
+                source: "graphify",
+                source_id: compiled.root_nodes.first().cloned(),
+                tags: Vec::new(),
+            }]);
+        }
+    }
     Ok(parse_graphify_output(&stdout, GRAPHIFY_LIMITS.max_results))
 }
 

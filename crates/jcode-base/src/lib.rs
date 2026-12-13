@@ -35,6 +35,7 @@ pub mod compaction;
 pub mod companion_client;
 pub mod config;
 pub mod console;
+pub mod context_compiler;
 pub mod copilot_usage;
 pub mod detected_emails;
 #[cfg(feature = "embeddings")]
