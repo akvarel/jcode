@@ -71,4 +71,3 @@ Executed on the rebased branch:
 
 Update the ohAgent gitlink separately on `update/jcode-v0.84.0` and preserve unrelated parent
 repository changes.
-
