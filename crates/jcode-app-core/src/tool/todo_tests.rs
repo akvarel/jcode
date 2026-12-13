@@ -176,6 +176,7 @@ fn hierarchy_patch_inherits_and_preserves_membership() {
         assert_eq!(stored[0]["content"], "A");
     }
 }
+use super::todo_goals::ignored_goal_groups_note;
 use super::*;
 
 #[test]
