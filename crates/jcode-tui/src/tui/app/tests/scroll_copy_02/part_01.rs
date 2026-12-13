@@ -1569,8 +1569,6 @@ fn test_changelog_overlay_mouse_drag_release_copies_text() {
         modifiers: KeyModifiers::empty(),
     });
 
-    // A copy was attempted (success/failure depends on clipboard availability
-    // in the test environment, but the selection path must have run).
     assert!(matches!(
         app.status_notice().as_deref(),
         Some("Copied selection · highlight remains visible")

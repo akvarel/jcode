@@ -97,6 +97,12 @@ impl Tool for PatchTool {
         // so edits from an external writer during preflight reject the batch.
         for file in &prepared {
             file.verify_unchanged().await?;
+            super::team_memory_guard::validate_team_memory_session_log_update(
+                &file.path,
+                file.old.as_deref().unwrap_or(""),
+                file.new.as_deref().unwrap_or(""),
+                super::session_may_write_team_memory(&ctx.session_id),
+            )?;
         }
         for (patch, file) in patches.iter().zip(prepared) {
             let (msg, diff) = file.apply(&ctx).await?;
@@ -151,7 +157,7 @@ fn parse_patch(text: &str) -> Result<Vec<FilePatch>> {
             let is_new = old_file == "/dev/null";
             let is_delete = new_file == "/dev/null";
             anyhow::ensure!(
-                !old_file.is_empty() && !new_file.is_empty() && !(is_new && is_delete),
+                !(old_file.is_empty() || new_file.is_empty() || is_new && is_delete),
                 "invalid unified file headers"
             );
             anyhow::ensure!(
@@ -529,6 +535,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn protected_memory_failure_prevents_all_batch_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("first"), "first\n").unwrap();
+        std::fs::create_dir(dir.path().join("TEAM_MEMORY")).unwrap();
+        let log = dir.path().join("TEAM_MEMORY/SESSION_LOG.md");
+        std::fs::write(&log, "existing\n").unwrap();
+        let diff = "--- a/first\n+++ b/first\n@@ -1 +1 @@\n-first\n+changed\n--- a/TEAM_MEMORY/SESSION_LOG.md\n+++ b/TEAM_MEMORY/SESSION_LOG.md\n@@ -1 +1 @@\n-existing\n+Session ended\n";
+        let error = PatchTool::new()
+            .execute(json!({"patch_text": diff}), context(dir.path()))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("TEAM_MEMORY"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("first")).unwrap(),
+            "first\n"
+        );
+        assert_eq!(std::fs::read_to_string(log).unwrap(), "existing\n");
+    }
+
     fn render(diff: &str, old: &str) -> Result<String> {
         let patches = parse_patch(diff)?;
         render_patch(&patches[0], old)
@@ -636,7 +662,7 @@ mod tests {
         let diff = "--- a/f\n+++ b/f\n@@ -2,3 +2,3 @@\n anchor\n-old\n+new\n suffix\n";
         // Reproduce the incident: git accepts the context at an offset, but
         // this applier must not interpret that as a valid absolute coordinate.
-        let mut git = std::process::Command::new("git")
+        let mut git = jcode_env::command("git")
             .args(["apply", "--check", "-"])
             .current_dir(dir.path())
             .stdin(std::process::Stdio::piped())

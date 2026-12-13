@@ -145,7 +145,8 @@ async fn codemode_exposes_only_unified_mcp_and_can_search() {
     assert!(out.output.contains("\"mcp\""), "{}", out.output);
     assert!(!out.output.contains("mcp_search"), "{}", out.output);
     assert!(!out.output.contains("mcp_call"), "{}", out.output);
-    assert!(out.output.contains("\"found\": []"), "{}", out.output);
+    assert!(out.output.contains("\"matches\": []"), "{}", out.output);
+    assert!(out.output.contains("\"total\": 0"), "{}", out.output);
 }
 
 #[tokio::test(flavor = "multi_thread")]

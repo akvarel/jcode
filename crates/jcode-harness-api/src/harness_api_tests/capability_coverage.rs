@@ -292,6 +292,16 @@ fn capability_report() {
     println!();
 }
 
+#[test]
+fn gap_dispositions_retain_their_explanation() {
+    let disposition = Gap("clients cannot reach the capability");
+
+    match disposition {
+        Gap(reason) => assert_eq!(reason, "clients cannot reach the capability"),
+        other => panic!("expected a gap disposition, got {other:?}"),
+    }
+}
+
 /// The SDK mirrors jcode's external credential locations by hand, so a new one
 /// added in Rust must also be inherited by launched instances.
 ///

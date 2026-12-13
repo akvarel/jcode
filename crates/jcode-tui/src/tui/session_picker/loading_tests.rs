@@ -10,7 +10,7 @@ const FORK_INTENT_MARKER: &str = "<system-reminder>\nThis session was forked (sp
 #[ignore = "local diagnostic: requires the original penguin and elephant transcripts in ~/.jcode"]
 fn fork_intent_real_penguin_render_search_outranks_desktop_bug() {
     let _env_lock = crate::storage::lock_test_env();
-    let home = std::env::var_os("HOME").expect("HOME for original saved sessions");
+    let home = jcode_env::var_os("HOME").expect("HOME for original saved sessions");
     let jcode_home = std::path::PathBuf::from(home).join(".jcode");
     let _home = EnvVarGuard::set_path("JCODE_HOME", &jcode_home);
     let sessions_dir = jcode_home.join("sessions");
@@ -73,13 +73,13 @@ struct EnvVarGuard {
 
 impl EnvVarGuard {
     fn set_path(key: &'static str, value: &std::path::Path) -> Self {
-        let prev = std::env::var_os(key);
+        let prev = jcode_env::var_os(key);
         crate::env::set_var(key, value);
         Self { key, prev }
     }
 
     fn set_str(key: &'static str, value: &str) -> Self {
-        let prev = std::env::var_os(key);
+        let prev = jcode_env::var_os(key);
         crate::env::set_var(key, value);
         Self { key, prev }
     }
@@ -745,12 +745,13 @@ fn load_sessions_prefers_todo_group_over_generated_title() {
             priority: "high".to_string(),
             id: "wire-title".to_string(),
             group: Some("Improve resume session names".to_string()),
-            confidence: Some(crate::todo::ConfidenceState::from_legacy_score(90)),
+            confidence: Some(crate::todo::ConfidenceState::Plausible),
             completion_confidence: None,
             waiting_reason: None,
+            step_blocker: None,
             requires_user_auth: None,
             waiting_on: Vec::new(),
-            confidence_history: vec![crate::todo::ConfidenceState::from_legacy_score(90)],
+            confidence_history: vec![crate::todo::ConfidenceState::Plausible],
             blocked_by: Vec::new(),
             assigned_to: None,
             stage: None,
@@ -830,12 +831,13 @@ fn load_sessions_keeps_custom_title_over_todo_group() {
             priority: "high".to_string(),
             id: "wire-title".to_string(),
             group: Some("Automatic todo title".to_string()),
-            confidence: Some(crate::todo::ConfidenceState::from_legacy_score(90)),
+            confidence: Some(crate::todo::ConfidenceState::Plausible),
             completion_confidence: None,
             waiting_reason: None,
+            step_blocker: None,
             requires_user_auth: None,
             waiting_on: Vec::new(),
-            confidence_history: vec![crate::todo::ConfidenceState::from_legacy_score(90)],
+            confidence_history: vec![crate::todo::ConfidenceState::Plausible],
             blocked_by: Vec::new(),
             assigned_to: None,
             stage: None,
@@ -1419,7 +1421,6 @@ fn summary_tracks_newest_message_timestamp_across_roles() {
         data.last_message_at.map(|t| t.to_rfc3339()),
         Some("2026-01-01T03:00:00+00:00".to_string())
     );
-
     let mut base: SessionMessageSummaryData = serde_json::from_str(
         r#"[{"role":"user","content":"a","timestamp":"2026-01-01T00:00:00Z"}]"#,
     )
@@ -1465,7 +1466,6 @@ fn external_previews_index_tool_blocks_at_their_own_weight() {
         ],
         "{index:?}"
     );
-
     let codex = temp.path().join("codex.jsonl");
     std::fs::write(
         &codex,

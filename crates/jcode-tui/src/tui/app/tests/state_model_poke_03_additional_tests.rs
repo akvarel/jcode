@@ -29,6 +29,7 @@ fn test_open_work_rearms_auto_poke_after_completion_gate_breaker() {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],

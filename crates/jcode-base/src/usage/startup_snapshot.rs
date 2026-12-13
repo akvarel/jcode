@@ -77,7 +77,7 @@ fn cache_path(socket: &Path) -> PathBuf {
 fn socket_identity(socket: &Path) -> Option<SocketIdentity> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let metadata = std::fs::symlink_metadata(socket).ok()?;
-    if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
+    if !metadata.file_type().is_socket() || metadata.uid() != jcode_sys::geteuid() {
         return None;
     }
     Some(SocketIdentity {
@@ -177,7 +177,7 @@ impl AccountUsageStartupPublisher {
 fn read_private(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let uid = unsafe { libc::geteuid() };
+    let uid = jcode_sys::geteuid();
     let parent = std::fs::symlink_metadata(path.parent()?).ok()?;
     if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o077 != 0 {
         return None;
@@ -267,7 +267,7 @@ fn read_snapshot(socket: &Path, path: &Path) -> Option<(Snapshot, Duration)> {
 fn discard_expired_windows(accounts: &mut [AccountUsageSnapshot], now_ms: u64) {
     for account in accounts {
         account.additional_windows.retain(|window| {
-            !window
+            window
                 .resets_at
                 .as_deref()
                 .and_then(|reset| match chrono::DateTime::parse_from_rfc3339(reset) {
@@ -279,7 +279,7 @@ fn discard_expired_windows(accounts: &mut [AccountUsageSnapshot], now_ms: u64) {
                         None
                     }
                 })
-                .is_some_and(|reset| i128::from(reset.timestamp_millis()) <= i128::from(now_ms))
+                .is_none_or(|reset| i128::from(reset.timestamp_millis()) > i128::from(now_ms))
         });
         let expired = account
             .resets_at

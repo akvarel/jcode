@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 use jcode_plan::PlanItem;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Cow;
@@ -463,6 +464,7 @@ pub fn completion_notification_with_lane_plan(
     }
     message.push_str("\n\nFinal response:\n");
     message.push_str(response.as_deref().unwrap_or("No report captured."));
+    message.push_str("\n\nCoordinator: consolidate substantive completed work into one concise TEAM_MEMORY summary when the repository uses TEAM_MEMORY. Never copy agent names, session IDs, transcript links, or empty completion stubs.");
     message
 }
 
@@ -614,6 +616,13 @@ mod tests {
             plan_item("c", "third"),
         ];
         assert_eq!(summarize_plan_items(&items, 2), "first; second (+1 more)");
+    }
+
+    #[test]
+    fn completion_notification_reminds_coordinator_to_consolidate_team_memory() {
+        let notification = completion_notification_message("worker", "completed", Some("Done"));
+        assert!(notification.contains("consolidate substantive completed work"));
+        assert!(notification.contains("Never copy agent names, session IDs"));
     }
 
     #[test]

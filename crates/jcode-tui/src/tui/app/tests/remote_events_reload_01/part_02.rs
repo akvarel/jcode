@@ -99,6 +99,7 @@ fn test_remote_done_settles_visible_timer_without_client_poke() {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],
@@ -128,7 +129,7 @@ fn test_remote_done_settles_visible_timer_without_client_poke() {
             msg.role == "user"
                 && msg
                     .content
-                    .contains("Continue working, or update the todo tool.")
+                    .contains("Keep working on them.")
         }));
     });
 }
@@ -155,14 +156,15 @@ fn test_remote_done_leaves_confidence_spike_challenge_to_daemon() {
                 priority: "high".to_string(),
                 blocked_by: Vec::new(),
                 assigned_to: None,
-                confidence: Some(crate::todo::ConfidenceState::from_legacy_score(0)),
-                completion_confidence: Some(crate::todo::ConfidenceState::from_legacy_score(100)),
+                confidence: Some(crate::todo::ConfidenceState::Speculative),
+                completion_confidence: Some(crate::todo::ConfidenceState::Verified),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
                 confidence_history: vec![
-                    crate::todo::ConfidenceState::from_legacy_score(0),
-                    crate::todo::ConfidenceState::from_legacy_score(100),
+                    crate::todo::ConfidenceState::Speculative,
+                    crate::todo::ConfidenceState::Verified,
                 ],
             }],
         )
@@ -171,7 +173,7 @@ fn test_remote_done_leaves_confidence_spike_challenge_to_daemon() {
         crate::todo::save_goals(
             &app.session.id,
             &[crate::todo::TodoGoal {
-                delivery_state: Some(crate::todo::DeliveryState::WorkflowValidated),
+                delivery_state: Some(crate::todo::DeliveryState::Delivered),
                 autonomy: Some(crate::todo::Autonomy::NecessaryFollowthrough),
                 iteration_maturity: Some(crate::todo::IterationMaturity::OutcomeReached),
                 feedback_loop_relevance: Some(crate::todo::FeedbackLoopRelevance::Representative),
@@ -216,10 +218,11 @@ fn test_remote_done_leaves_completion_confidence_gate_to_daemon() {
                 priority: "high".to_string(),
                 blocked_by: Vec::new(),
                 assigned_to: None,
-                confidence: Some(crate::todo::ConfidenceState::from_legacy_score(80)),
-                completion_confidence: Some(crate::todo::ConfidenceState::from_legacy_score(80)),
+                confidence: Some(crate::todo::ConfidenceState::Plausible),
+                completion_confidence: Some(crate::todo::ConfidenceState::Plausible),
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],
@@ -229,7 +232,7 @@ fn test_remote_done_leaves_completion_confidence_gate_to_daemon() {
         crate::todo::save_goals(
             &app.session.id,
             &[crate::todo::TodoGoal {
-                delivery_state: Some(crate::todo::DeliveryState::WorkflowValidated),
+                delivery_state: Some(crate::todo::DeliveryState::Delivered),
                 autonomy: Some(crate::todo::Autonomy::NecessaryFollowthrough),
                 iteration_maturity: Some(crate::todo::IterationMaturity::OutcomeReached),
                 feedback_loop_relevance: Some(crate::todo::FeedbackLoopRelevance::Representative),
@@ -277,6 +280,7 @@ fn test_remote_poke_status_and_off_update_state() {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],
@@ -494,6 +498,7 @@ fn test_remote_done_does_not_challenge_moderate_or_unrecorded_confidence_jumps()
                     confidence: Some(planning),
                     completion_confidence: Some(completion),
                     waiting_reason: None,
+                    step_blocker: None,
                     requires_user_auth: None,
                     waiting_on: Vec::new(),
                     confidence_history: history,

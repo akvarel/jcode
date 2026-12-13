@@ -201,6 +201,16 @@ impl Tool for EditTool {
         let content = tokio::fs::read_to_string(&path).await?;
         let (new_content, applied) = apply_edits(&content, &edits, &params.file_path)?;
 
+        // Preserve the immutable/append-only TEAM_MEMORY/SESSION_LOG.md invariant.
+        // `apply_edits` is all-or-nothing, so validating here rejects the whole
+        // edit before anything is written.
+        super::team_memory_guard::validate_team_memory_session_log_update(
+            &path,
+            &content,
+            &new_content,
+            super::session_may_write_team_memory(&ctx.session_id),
+        )?;
+
         tokio::fs::write(&path, &new_content).await?;
         super::edit_stats::record(&ctx, &content, &new_content, false).await;
 

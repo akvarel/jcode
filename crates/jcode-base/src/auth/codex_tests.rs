@@ -28,13 +28,13 @@ struct EnvVarGuard {
 
 impl EnvVarGuard {
     fn set(key: &'static str, value: &str) -> Self {
-        let previous = std::env::var_os(key);
+        let previous = jcode_env::var_os(key);
         crate::env::set_var(key, value);
         Self { key, previous }
     }
 
     fn set_path(key: &'static str, value: &std::path::Path) -> Self {
-        let previous = std::env::var_os(key);
+        let previous = jcode_env::var_os(key);
         crate::env::set_var(key, value);
         Self { key, previous }
     }
@@ -242,9 +242,14 @@ fn multi_account_active_switch_works() {
     })
     .unwrap();
 
-    assert_eq!(active_account_label().as_deref(), Some("openai-otter"));
-    set_active_account("openai-fox").unwrap();
-    assert_eq!(active_account_label().as_deref(), Some("openai-fox"));
+    let labels = list_accounts()
+        .unwrap()
+        .into_iter()
+        .map(|account| account.label)
+        .collect::<Vec<_>>();
+    assert_eq!(active_account_label().as_deref(), Some(labels[0].as_str()));
+    set_active_account(&labels[1]).unwrap();
+    assert_eq!(active_account_label().as_deref(), Some(labels[1].as_str()));
 
     let creds = load_credentials().unwrap();
     assert_eq!(creds.access_token, "at_work");

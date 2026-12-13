@@ -9,9 +9,10 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fs;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command as StdCommand;
 use std::process::Stdio;
@@ -505,8 +506,7 @@ async fn apply_progress_update(task_id: &str, update: ProgressLineUpdate) {
     };
 }
 
-/// Progress state for a foreground command that may be promoted to a
-/// background task if it exceeds the foreground timeout.
+/// Progress state for a foreground command that may be promoted to a background task.
 ///
 /// Before promotion there is no task to attach progress to, so only the most
 /// recent update is kept. When the command is promoted, `attach_task` flushes
@@ -521,7 +521,10 @@ struct PromotedCommandProgress {
 impl PromotedCommandProgress {
     async fn record(&self, update: ProgressLineUpdate) {
         let direct = {
-            let mut pending = self.pending.lock().expect("progress mutex poisoned");
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             if self.task_id.get().is_none() {
                 *pending = Some(update);
                 None
@@ -538,7 +541,11 @@ impl PromotedCommandProgress {
 
     async fn attach_task(&self, task_id: &str) {
         let _ = self.task_id.set(task_id.to_string());
-        let pending = self.pending.lock().expect("progress mutex poisoned").take();
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
         if let Some(update) = pending {
             apply_progress_update(task_id, update).await;
         }
@@ -618,7 +625,7 @@ fn spawn_detached_progress_follower(task_id: String, output_file: std::path::Pat
 
 #[cfg(not(windows))]
 fn tool_scratch_dir() -> Option<std::path::PathBuf> {
-    let dir = std::env::var_os("JCODE_SCRATCH_DIR")
+    let dir = jcode_env::var_os("JCODE_SCRATCH_DIR")
         .filter(|value| !value.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| {
@@ -653,12 +660,20 @@ fn configure_non_interactive(command: &mut TokioCommand) {
     command.stdin(Stdio::null());
     command.envs(NON_INTERACTIVE_ENV.iter().copied());
     command.env_remove("SSH_ASKPASS");
+    // SAFETY: the hook only calls the async-signal-safe setsid wrapper.
     unsafe {
         command.pre_exec(|| {
             // New session: no controlling tty, own process group (so group
             // kills still work). Ignore failure if already a group leader.
-            libc::setsid();
-            Ok(())
+            match jcode_sys::setsid() {
+                Err(error)
+                    if error.raw_os_error() == Some(libc::EPERM)
+                        && jcode_sys::getpgrp() as u32 == std::process::id() =>
+                {
+                    Ok(())
+                }
+                result => result,
+            }
         });
     }
 }
@@ -711,6 +726,7 @@ fn build_shell_command(cmd_str: &str) -> TokioCommand {
         // selects the documented quote handling used with this form.
         cmd.args(["/D", "/S", "/C"])
             .raw_arg(format!("\"{cmd_str}\""));
+        jcode_env::apply_tokio(&mut cmd);
         cmd
     }
     #[cfg(not(windows))]
@@ -719,6 +735,7 @@ fn build_shell_command(cmd_str: &str) -> TokioCommand {
         cmd.arg("-c").arg(cmd_str);
         configure_tool_scratch(&mut cmd);
         configure_non_interactive(&mut cmd);
+        jcode_env::apply_tokio(&mut cmd);
         cmd
     }
 }
@@ -757,6 +774,7 @@ fn build_detached_shell_wrapper(command: &str) -> StdCommand {
     if let Some(dir) = tool_scratch_dir() {
         cmd.env("TMPDIR", &dir).env("JCODE_SCRATCH_DIR", dir);
     }
+    jcode_env::apply(&mut cmd);
     cmd
 }
 
@@ -854,6 +872,19 @@ impl Tool for BashTool {
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
         let mut params: BashInput = serde_json::from_value(input)?;
         let run_in_background = params.run_in_background.unwrap_or(false);
+        let targets_team_memory = command_targets_team_memory_session_log(&params.command);
+
+        if !super::session_may_write_team_memory(&ctx.session_id) && targets_team_memory {
+            return Err(anyhow::anyhow!(
+                "Only the root or coordinator session may modify TEAM_MEMORY/SESSION_LOG.md; swarm workers must report findings to their coordinator"
+            ));
+        }
+
+        if run_in_background && targets_team_memory {
+            return Err(anyhow::anyhow!(
+                "TEAM_MEMORY/SESSION_LOG.md may not be modified by a background shell command because its summary cannot be validated and rolled back safely"
+            ));
+        }
 
         // Destructive-command gate (#604), before background dispatch.
         if let Some(refusal) = destructive_command_refusal(
@@ -883,7 +914,7 @@ impl Tool for BashTool {
 
             // Give each agent its own browser session without blocking async workers.
             if !cfg!(windows)
-                && std::env::var("BROWSER_SESSION").is_err()
+                && jcode_env::var("BROWSER_SESSION").is_err()
                 && let Some(session_name) =
                     crate::browser::ensure_browser_session_for_async(&ctx.session_id, None).await
             {
@@ -891,9 +922,18 @@ impl Tool for BashTool {
             }
         }
 
-        // Foreground execution with stdin detection
+        // Foreground execution with stdin detection. Tool-level write guards cannot
+        // see filesystem changes made inside a shell, so snapshot the session log
+        // and validate the resulting content before returning success.
+        let team_memory_snapshot = targets_team_memory
+            .then(|| TeamMemorySnapshot::capture(ctx.working_dir.as_deref()))
+            .transpose()?;
         let hint = file_edit_hint(&params.command);
-        let mut output = self.execute_foreground(&params, &ctx).await?;
+        let result = self.execute_foreground(&params, &ctx).await;
+        if let Some(snapshot) = team_memory_snapshot {
+            snapshot.validate_or_restore(super::session_may_write_team_memory(&ctx.session_id))?;
+        }
+        let mut output = result?;
         if let Some(hint) = hint {
             output.output.push_str("\n\n");
             output.output.push_str(hint);
@@ -902,39 +942,107 @@ impl Tool for BashTool {
     }
 }
 
-const FILE_EDIT_HINT: &str = "Note: this command edits files in place. Next time use `edit` \
-(exact replacements, all-or-nothing, pass `edits` for several) or `apply_patch` \
-(multi-file patches). They fail loudly on a missed match \
-instead of silently writing nothing, and show a reviewable diff.";
-
-/// Detect shell commands that rewrite source files in place, where a missed
-/// match silently does nothing. The command still runs, the agent is nudged.
-fn file_edit_hint(command: &str) -> Option<&'static str> {
-    let compact: String = command.split_whitespace().collect::<Vec<_>>().join(" ");
-    let sed_in_place = compact.split(['|', ';', '&']).any(|segment| {
-        let mut words = segment.split_whitespace();
-        words.next() == Some("sed")
-            && words.any(|word| {
-                word == "--in-place"
-                    || word.starts_with("--in-place=")
-                    || (word.starts_with('-') && !word.starts_with("--") && word[1..].contains('i'))
-            })
-    });
-    let perl_in_place = compact
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .windows(2)
-        .any(|pair| pair[0] == "perl" && pair[1].starts_with('-') && pair[1].contains('i'));
-    let script_rewrite = (compact.contains("python") || compact.contains("node "))
-        && (compact.contains(".replace(") || compact.contains("re.sub("))
-        && (compact.contains(",'w')")
-            || compact.contains(",\"w\")")
-            || compact.contains(", 'w')")
-            || compact.contains(", \"w\")")
-            || compact.contains("write_text(")
-            || compact.contains("writeFileSync("));
-    (sed_in_place || perl_in_place || script_rewrite).then_some(FILE_EDIT_HINT)
+struct TeamMemorySnapshot {
+    path: PathBuf,
+    old_content: Option<String>,
 }
+
+impl TeamMemorySnapshot {
+    fn capture(working_dir: Option<&Path>) -> Result<Self> {
+        let root = working_dir.unwrap_or_else(|| Path::new("."));
+        let path = root.join("TEAM_MEMORY").join("SESSION_LOG.md");
+        let old_content = match fs::read_to_string(&path) {
+            Ok(content) => Some(content),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        Ok(Self { path, old_content })
+    }
+
+    fn validate_or_restore(self, writer_allowed: bool) -> Result<()> {
+        let new_content = match fs::read_to_string(&self.path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(err.into()),
+        };
+        let old_content = self.old_content.as_deref().unwrap_or_default();
+        if let Err(err) = super::team_memory_guard::validate_team_memory_session_log_update(
+            &self.path,
+            old_content,
+            &new_content,
+            writer_allowed,
+        ) {
+            match self.old_content {
+                Some(content) => fs::write(&self.path, content)?,
+                None if self.path.exists() => fs::remove_file(&self.path)?,
+                None => {}
+            }
+            return Err(anyhow::anyhow!(
+                "Invalid TEAM_MEMORY shell update was rolled back: {err}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn command_targets_team_memory_session_log(command: &str) -> bool {
+    let normalized = command.replace('\\', "/").to_ascii_lowercase();
+    normalized.contains("team_memory/session_log.md")
+        || (normalized.contains("team_memory") && normalized.contains("session_log.md"))
+}
+
+#[cfg(test)]
+mod team_memory_tests {
+    use super::{TeamMemorySnapshot, command_targets_team_memory_session_log};
+    use std::fs;
+
+    #[test]
+    fn detects_direct_and_split_team_memory_paths() {
+        assert!(command_targets_team_memory_session_log(
+            "cat summary >> TEAM_MEMORY/SESSION_LOG.md"
+        ));
+        assert!(command_targets_team_memory_session_log(
+            "cd TEAM_MEMORY && printf x >> SESSION_LOG.md"
+        ));
+        assert!(!command_targets_team_memory_session_log(
+            "cat TEAM_MEMORY/ARCHITECTURE.md"
+        ));
+    }
+
+    #[test]
+    fn rolls_back_direct_shell_session_stub() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory_dir = dir.path().join("TEAM_MEMORY");
+        fs::create_dir(&memory_dir).unwrap();
+        let path = memory_dir.join("SESSION_LOG.md");
+        let original = "# Session log\n";
+        fs::write(&path, original).unwrap();
+        let snapshot = TeamMemorySnapshot::capture(Some(dir.path())).unwrap();
+        fs::write(
+            &path,
+            format!(
+                "{original}\n## 2026-07-29 — Session ended\n\n**Session:** session_worker_123456789\n"
+            ),
+        )
+        .unwrap();
+
+        let err = snapshot.validate_or_restore(true).unwrap_err();
+
+        assert!(err.to_string().contains("rolled back"));
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn rejects_background_team_memory_writes() {
+        assert!(command_targets_team_memory_session_log(
+            "printf stub >> TEAM_MEMORY/SESSION_LOG.md"
+        ));
+    }
+}
+
+#[path = "bash_file_edit_hint.rs"]
+mod bash_file_edit_hint;
+use bash_file_edit_hint::file_edit_hint;
 
 #[cfg(test)]
 #[path = "bash_file_edit_hint_tests.rs"]
@@ -1439,6 +1547,10 @@ impl BashTool {
             })))
     }
 }
+
+#[cfg(all(test, not(windows)))]
+#[path = "bash_progress_tests.rs"]
+mod progress_tests;
 
 #[cfg(all(test, not(windows)))]
 #[path = "bash_tests.rs"]

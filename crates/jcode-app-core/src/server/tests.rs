@@ -3,6 +3,7 @@
 use super::{
     FileAccess, Server, SessionInterruptQueues, SwarmMember, dispatch_background_task_completion,
     file_activity_scope_label, persist_swarm_state_snapshot, remove_session_entry,
+    swarm_watch_runtime, swarm_watch_status,
 };
 use crate::agent::Agent;
 use crate::bus::{
@@ -86,6 +87,25 @@ fn file_activity_scope_label_classifies_overlap() {
 
     let current = file_touch_with_summary(None);
     assert_eq!(file_activity_scope_label(&previous, &current), "same file");
+}
+
+#[test]
+fn swarm_watch_runtime_reconciles_running_success_and_failure() {
+    use crate::orchestration_watchdog::RuntimeState;
+
+    let mut summary = crate::protocol::PlanGraphStatus::empty_for_swarm("swarm-watch");
+    summary.item_count = 2;
+    summary.active_ids = vec!["node-a".to_string()];
+    assert_eq!(swarm_watch_runtime(&summary, 1), RuntimeState::Running);
+
+    summary.active_ids.clear();
+    summary.completed_ids = vec!["node-a".to_string(), "node-b".to_string()];
+    assert_eq!(swarm_watch_runtime(&summary, 0), RuntimeState::Completed);
+
+    summary.completed_ids = vec!["node-a".to_string()];
+    summary.failed_ids = vec!["node-b".to_string()];
+    assert_eq!(swarm_watch_runtime(&summary, 0), RuntimeState::Failed);
+    assert!(swarm_watch_status("swarm-watch", &summary, 0).contains("failed=1"));
 }
 
 #[tokio::test]
@@ -214,7 +234,7 @@ impl Drop for EnvGuard {
 
 impl ScopedEnvVar {
     fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
-        let prev = std::env::var_os(key);
+        let prev = jcode_env::var_os(key);
         crate::env::set_var(key, value);
         // Config is cached with a recheck interval; config-backed env vars
         // such as JCODE_WAKE_MODE must be observed immediately.
@@ -235,9 +255,9 @@ impl Drop for ScopedEnvVar {
 }
 
 fn configure_test_env(root: &tempfile::TempDir) -> EnvGuard {
-    let prev_home = std::env::var_os("JCODE_HOME");
-    let prev_runtime_dir = std::env::var_os("JCODE_RUNTIME_DIR");
-    let prev_socket = std::env::var_os("JCODE_SOCKET");
+    let prev_home = jcode_env::var_os("JCODE_HOME");
+    let prev_runtime_dir = jcode_env::var_os("JCODE_RUNTIME_DIR");
+    let prev_socket = jcode_env::var_os("JCODE_SOCKET");
     let home_dir = root.path().join("home");
     let runtime_dir = root.path().join("runtime");
     std::fs::create_dir_all(&home_dir).expect("create home dir");
@@ -488,6 +508,7 @@ async fn swarm_worker_report_does_not_revive_cancelled_root() {
 #[tokio::test]
 async fn background_task_wake_runs_live_session_immediately_when_idle() {
     let _env_lock = crate::storage::lock_test_env();
+    let _wake_mode = ScopedEnvVar::set("JCODE_WAKE_MODE", "internal");
     let provider = Arc::new(StreamingMockProvider::default());
     provider.queue_response(vec![
         StreamEvent::TextDelta("Build result processed.".to_string()),
@@ -979,6 +1000,105 @@ async fn background_task_notify_without_wake_does_not_queue_soft_interrupt() {
     );
 }
 
+#[test]
+fn background_completion_acknowledges_only_delivered_notifications() {
+    use crate::orchestration_watchdog::{
+        OrchestrationWatchdog, ReconcileObservation, RetryPolicy, RuntimeState, WatchSpec,
+    };
+
+    let _guard = crate::storage::lock_test_env();
+    let home = tempfile::tempdir().expect("isolated home");
+    let _home = ScopedEnvVar::set("JCODE_HOME", home.path());
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    runtime.block_on(async {
+        for (job_id, notify, attached, expected_delivered) in [
+            ("notify-unattached", true, false, false),
+            ("notify-attached", true, true, true),
+            ("silent-attached", false, true, true),
+        ] {
+            let watchdog = OrchestrationWatchdog::new();
+            watchdog
+                .register(WatchSpec {
+                    job_id: job_id.to_string(),
+                    dedupe_key: job_id.to_string(),
+                    owner_session_id: "delivery-session".to_string(),
+                    worker_session_id: None,
+                    process_id: None,
+                    working_dir: home.path().to_path_buf(),
+                    baseline_sha: None,
+                    expected_sha: None,
+                    expected_artifacts: Vec::new(),
+                    deadline: None,
+                    stale_after: chrono::Duration::hours(1),
+                    retry: RetryPolicy::default(),
+                })
+                .expect("register watch");
+            watchdog
+                .reconcile(
+                    job_id,
+                    ReconcileObservation::runtime(RuntimeState::Completed),
+                )
+                .expect("complete watch");
+            assert!(
+                watchdog
+                    .claim_terminal_delivery(job_id, "test-dispatcher")
+                    .expect("claim delivery")
+                    .is_some()
+            );
+
+            let sessions = Arc::new(super::session_manager::SessionManager::from_agents(
+                HashMap::new(),
+            ));
+            let queues = Arc::new(RwLock::new(HashMap::new()));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let members = Arc::new(RwLock::new(if attached {
+                HashMap::from([(
+                    "delivery-session".to_string(),
+                    attached_swarm_member("delivery-session", tx),
+                )])
+            } else {
+                HashMap::new()
+            }));
+            let task = BackgroundTaskCompleted {
+                task_id: job_id.to_string(),
+                tool_name: "bash".to_string(),
+                display_name: None,
+                session_id: "delivery-session".to_string(),
+                status: BackgroundTaskStatus::Completed,
+                exit_code: Some(0),
+                output_preview: "done".to_string(),
+                output_file: home.path().join("output"),
+                duration_secs: 0.1,
+                notify,
+                wake: false,
+            };
+            let (swarms, history, counter, events) = empty_swarm_status_state();
+            dispatch_background_task_completion(
+                &task, &sessions, &queues, &members, &swarms, &history, &counter, &events,
+            )
+            .await;
+
+            let record = watchdog.get(job_id).expect("read watch").expect("watch");
+            assert_eq!(
+                record.audit.iter().any(|event| event.kind == "delivered"),
+                expected_delivered,
+                "{job_id}"
+            );
+            if attached {
+                let expected_scope = if notify {
+                    "background_task"
+                } else {
+                    "background_activity"
+                };
+                assert!(matches!(rx.try_recv(), Ok(ServerEvent::Notification {
+                    notification_type: NotificationType::Message { scope: Some(scope), .. },
+                    ..
+                }) if scope == expected_scope));
+            }
+        }
+    });
+}
+
 #[tokio::test]
 async fn background_task_progress_notifies_attached_clients() {
     let provider: Arc<dyn Provider> = Arc::new(StreamingMockProvider::default());
@@ -1038,3 +1158,6 @@ mod startup_recovery;
 
 #[path = "mobile_local_tests.rs"]
 mod mobile_local;
+
+#[path = "idle_plan_watchdog_tests.rs"]
+mod idle_plan_watchdog_tests;

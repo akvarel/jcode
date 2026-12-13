@@ -42,6 +42,7 @@ fn failed_connect_cooldown(failures: u32) -> Duration {
         .min(MAX_FAILED_CONNECT_RETRY_COOLDOWN)
 }
 
+#[derive(Debug)]
 enum ConnectAttempt {
     Connected,
     Leader(Arc<Notify>),
@@ -505,11 +506,15 @@ mod tests {
     use crate::mcp::protocol::McpConfig;
     use std::sync::Arc;
 
-    #[tokio::test]
-    async fn issue_790_reload_reuses_default_config_directory() {
+    #[test]
+    fn issue_790_reload_reuses_default_config_directory() {
         let _guard = crate::storage::lock_test_env();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
         let original_cwd = std::env::current_dir().expect("current cwd");
-        let previous_home = std::env::var_os("JCODE_HOME");
+        let previous_home = jcode_env::var_os("JCODE_HOME");
         let home = tempfile::tempdir().expect("home tempdir");
         let first_project = tempfile::tempdir().expect("first project tempdir");
         let second_project = tempfile::tempdir().expect("second project tempdir");
@@ -527,7 +532,6 @@ mod tests {
 
         std::env::set_current_dir(first_project.path()).expect("set first project cwd");
         let pool = SharedMcpPool::from_default_config();
-        let initially_loaded_first = pool.config().await.servers.contains_key("first");
 
         std::fs::write(
             first_project.path().join(".mcp.json"),
@@ -536,8 +540,18 @@ mod tests {
         .expect("update first project config");
 
         std::env::set_current_dir(second_project.path()).expect("set second project cwd");
-        let _ = pool.reload().await;
-        let reloaded = pool.config().await;
+        let (initially_loaded_first, reloaded_first, reloaded_first_reloaded, reloaded_second) =
+            runtime.block_on(async {
+                let initially_loaded_first = pool.config().await.servers.contains_key("first");
+                let _ = pool.reload().await;
+                let reloaded = pool.config().await;
+                (
+                    initially_loaded_first,
+                    reloaded.servers.contains_key("first"),
+                    reloaded.servers.contains_key("first-reloaded"),
+                    reloaded.servers.contains_key("second"),
+                )
+            });
 
         std::env::set_current_dir(original_cwd).expect("restore cwd");
         if let Some(previous_home) = previous_home {
@@ -547,9 +561,9 @@ mod tests {
         }
 
         assert!(initially_loaded_first);
-        assert!(!reloaded.servers.contains_key("first"));
-        assert!(reloaded.servers.contains_key("first-reloaded"));
-        assert!(!reloaded.servers.contains_key("second"));
+        assert!(!reloaded_first);
+        assert!(reloaded_first_reloaded);
+        assert!(!reloaded_second);
     }
 
     #[tokio::test]
@@ -569,6 +583,37 @@ mod tests {
         };
 
         assert!(Arc::ptr_eq(&first_notify, &second_notify));
+    }
+
+    #[tokio::test]
+    async fn begin_connect_replaces_dead_client() {
+        // A handle whose child process has exited must not be returned as
+        // "Connected": every tool call on it would fail with a closed writer
+        // channel. begin_connect should drop the stale client/handle and
+        // return Leader so a fresh process is spawned.
+        let pool = Arc::new(SharedMcpPool::new(McpConfig::default()));
+
+        // A handle with no backing client is treated as dead (crashed
+        // process): begin_connect must clean it up and return Leader.
+        pool.handles.write().await.insert(
+            "stale".to_string(),
+            crate::mcp::McpHandle::new_dummy_for_tests("stale".to_string()),
+        );
+        pool.ref_counts.lock().await.insert("stale".to_string(), 1);
+
+        let attempt = pool.begin_connect("stale").await;
+        match attempt {
+            ConnectAttempt::Leader(_) => {
+                // Stale handle was cleaned up; a fresh connect will spawn.
+            }
+            other => panic!("stale handle must yield Leader, got {other:?}"),
+        }
+
+        // The stale handle must be gone from the pool.
+        assert!(!pool.handles.read().await.contains_key("stale"));
+        assert!(!pool.clients.lock().await.contains_key("stale"));
+        // Existing sessions still own references while transport reconnects.
+        assert_eq!(pool.ref_counts.lock().await.get("stale"), Some(&1));
     }
 
     #[tokio::test]

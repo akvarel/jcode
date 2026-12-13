@@ -4,8 +4,8 @@ use super::*;
 fn novita_login_saves_private_key_and_rejects_empty_replacement() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::TempDir::new().unwrap();
-    let prev_home = std::env::var_os("JCODE_HOME");
-    let prev_key = std::env::var_os("NOVITA_API_KEY");
+    let prev_home = jcode_env::var_os("JCODE_HOME");
+    let prev_key = jcode_env::var_os("NOVITA_API_KEY");
     crate::env::set_var("JCODE_HOME", temp.path());
     let profile = crate::provider_catalog::NOVITA_PROFILE;
     login_openai_compatible_flow(
@@ -22,7 +22,7 @@ fn novita_login_saves_private_key_and_rejects_empty_replacement() {
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(saved.contains("NOVITA_API_KEY=novita_test_key"));
     // File only (#1386): the key must not be copied into the process env.
-    assert_eq!(std::env::var_os("NOVITA_API_KEY"), prev_key);
+    assert_eq!(jcode_env::var_os("NOVITA_API_KEY"), prev_key);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -77,7 +77,7 @@ fn scriptable_resume_command_matches_input_kind() {
 fn load_pending_login_removes_expired_record() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::TempDir::new().expect("temp dir");
-    let prev_home = std::env::var_os("JCODE_HOME");
+    let prev_home = jcode_env::var_os("JCODE_HOME");
     crate::env::set_var("JCODE_HOME", temp.path());
 
     let path = pending_login_path("openai", None).expect("pending path");
@@ -103,7 +103,7 @@ fn load_pending_login_removes_expired_record() {
 fn load_pending_login_accepts_legacy_format() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::TempDir::new().expect("temp dir");
-    let prev_home = std::env::var_os("JCODE_HOME");
+    let prev_home = jcode_env::var_os("JCODE_HOME");
     crate::env::set_var("JCODE_HOME", temp.path());
 
     let path = pending_login_path("gemini", None).expect("pending path");
@@ -235,7 +235,7 @@ struct ScopedLoginTestHome(Option<std::ffi::OsString>);
 
 impl ScopedLoginTestHome {
     fn new(path: &Path) -> Self {
-        let previous = std::env::var_os("JCODE_HOME");
+        let previous = jcode_env::var_os("JCODE_HOME");
         crate::env::set_var("JCODE_HOME", path);
         Self(previous)
     }
@@ -247,98 +247,100 @@ impl Drop for ScopedLoginTestHome {
     }
 }
 
-#[tokio::test]
-async fn scoped_concurrent_begin_completion_and_cancel_are_isolated() {
+#[test]
+fn scoped_concurrent_begin_completion_and_cancel_are_isolated() {
     let _guard = crate::storage::lock_test_env();
-    let temp = tempfile::TempDir::new().unwrap();
-    let _home = ScopedLoginTestHome::new(temp.path());
-    let provider = crate::provider_catalog::resolve_login_provider("openai").unwrap();
-    let options_a = LoginOptions {
-        flow_id: Some("flow-a".into()),
-        print_auth_url: true,
-        json: true,
-        no_browser: true,
-        ..Default::default()
-    };
-    let options_b = LoginOptions {
-        flow_id: Some("flow-b".into()),
-        ..options_a.clone()
-    };
-    let (a, b) = tokio::join!(
-        start_scriptable_login(provider, None, &options_a),
-        start_scriptable_login(provider, None, &options_b),
-    );
-    assert_eq!(a.unwrap(), LoginFlowOutcome::Deferred);
-    assert_eq!(b.unwrap(), LoginFlowOutcome::Deferred);
-    let path_a = pending_login_path("openai", Some("flow-a")).unwrap();
-    let path_b = pending_login_path("openai", Some("flow-b")).unwrap();
-    assert_ne!(path_a, path_b);
-    let record_a: PendingScriptableLoginRecord =
-        serde_json::from_str(&std::fs::read_to_string(&path_a).unwrap()).unwrap();
-    let record_b: PendingScriptableLoginRecord =
-        serde_json::from_str(&std::fs::read_to_string(&path_b).unwrap()).unwrap();
-    match (&record_a.login, &record_b.login) {
-        (
-            PendingScriptableLogin::Openai {
-                verifier: a,
-                state: sa,
-                ..
-            },
-            PendingScriptableLogin::Openai {
-                verifier: b,
-                state: sb,
-                ..
-            },
-        ) => {
-            assert_ne!(a, b);
-            assert_ne!(sa, sb);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let temp = tempfile::TempDir::new().unwrap();
+        let _home = ScopedLoginTestHome::new(temp.path());
+        let provider = crate::provider_catalog::resolve_login_provider("openai").unwrap();
+        let options_a = LoginOptions {
+            flow_id: Some("flow-a".into()),
+            print_auth_url: true,
+            json: true,
+            no_browser: true,
+            ..Default::default()
+        };
+        let options_b = LoginOptions {
+            flow_id: Some("flow-b".into()),
+            ..options_a.clone()
+        };
+        let (a, b) = tokio::join!(
+            start_scriptable_login(provider, None, &options_a),
+            start_scriptable_login(provider, None, &options_b),
+        );
+        assert_eq!(a.unwrap(), LoginFlowOutcome::Deferred);
+        assert_eq!(b.unwrap(), LoginFlowOutcome::Deferred);
+        let path_a = pending_login_path("openai", Some("flow-a")).unwrap();
+        let path_b = pending_login_path("openai", Some("flow-b")).unwrap();
+        assert_ne!(path_a, path_b);
+        let record_a: PendingScriptableLoginRecord =
+            serde_json::from_str(&std::fs::read_to_string(&path_a).unwrap()).unwrap();
+        let record_b: PendingScriptableLoginRecord =
+            serde_json::from_str(&std::fs::read_to_string(&path_b).unwrap()).unwrap();
+        match (&record_a.login, &record_b.login) {
+            (
+                PendingScriptableLogin::Openai {
+                    verifier: a,
+                    state: sa,
+                    ..
+                },
+                PendingScriptableLogin::Openai {
+                    verifier: b,
+                    state: sb,
+                    ..
+                },
+            ) => {
+                assert_ne!(a, b);
+                assert_ne!(sa, sb);
+            }
+            _ => panic!("expected OpenAI records"),
         }
-        _ => panic!("expected OpenAI records"),
-    }
-    assert!(!pending_login_path("openai", None).unwrap().exists());
-    // Auth-code rejection happens only after loading the selected flow, before any HTTP call.
-    let error = complete_scriptable_openai_login(
-        "openai",
-        &options_a,
-        ProvidedAuthInput::AuthCode("unused".into()),
-    )
-    .await
-    .unwrap_err();
-    assert!(error.to_string().contains("requires --callback-url"));
-    let missing = LoginOptions {
-        flow_id: Some("missing".into()),
-        ..options_a.clone()
-    };
-    let error = complete_scriptable_openai_login(
-        "openai",
-        &missing,
-        ProvidedAuthInput::AuthCode("unused".into()),
-    )
-    .await
-    .unwrap_err();
-    assert!(error.to_string().contains("No pending"));
-    let legacy = pending_login_path("openai", None).unwrap();
-    let other_provider = pending_login_path("claude", Some("flow-a")).unwrap();
-    let credentials = temp.path().join("openai-auth.json");
-    for path in [&legacy, &other_provider, &credentials] {
-        std::fs::write(path, "preserve me").unwrap();
-    }
-    let before_b = std::fs::read(&path_b).unwrap();
-    let cancel = LoginOptions {
-        flow_id: Some("flow-a".into()),
-        cancel: true,
-        json: true,
-        ..Default::default()
-    };
-    run_login_provider(provider, None, cancel.clone())
+        assert!(!pending_login_path("openai", None).unwrap().exists());
+        // Auth-code rejection happens only after loading the selected flow, before any HTTP call.
+        let error = complete_scriptable_openai_login(
+            "openai",
+            &options_a,
+            ProvidedAuthInput::AuthCode("unused".into()),
+        )
         .await
-        .unwrap();
-    run_login_provider(provider, None, cancel).await.unwrap();
-    assert!(!path_a.exists());
-    assert_eq!(std::fs::read(&path_b).unwrap(), before_b);
-    for path in [&legacy, &other_provider, &credentials] {
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "preserve me");
-    }
+        .unwrap_err();
+        assert!(error.to_string().contains("requires --callback-url"));
+        let missing = LoginOptions {
+            flow_id: Some("missing".into()),
+            ..options_a.clone()
+        };
+        let error = complete_scriptable_openai_login(
+            "openai",
+            &missing,
+            ProvidedAuthInput::AuthCode("unused".into()),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("No pending"));
+        let legacy = pending_login_path("openai", None).unwrap();
+        let other_provider = pending_login_path("claude", Some("flow-a")).unwrap();
+        let credentials = temp.path().join("openai-auth.json");
+        for path in [&legacy, &other_provider, &credentials] {
+            std::fs::write(path, "preserve me").unwrap();
+        }
+        let before_b = std::fs::read(&path_b).unwrap();
+        let cancel = LoginOptions {
+            flow_id: Some("flow-a".into()),
+            cancel: true,
+            json: true,
+            ..Default::default()
+        };
+        run_login_provider(provider, None, cancel.clone())
+            .await
+            .unwrap();
+        run_login_provider(provider, None, cancel).await.unwrap();
+        assert!(!path_a.exists());
+        assert_eq!(std::fs::read(&path_b).unwrap(), before_b);
+        for path in [&legacy, &other_provider, &credentials] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "preserve me");
+        }
+    });
 }
 
 #[tokio::test]
@@ -421,8 +423,8 @@ fn scoped_concurrent_begin_and_cancel_never_resurrect_pending_state() {
 async fn complete_saved_muse_subscription_login_uses_code_only_path() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::TempDir::new().expect("temp dir");
-    let prev_home = std::env::var_os("JCODE_HOME");
-    let prev_opt_in = std::env::var_os(auth::muse::EXPERIMENTAL_ENV_VAR);
+    let prev_home = jcode_env::var_os("JCODE_HOME");
+    let prev_opt_in = jcode_env::var_os(auth::muse::EXPERIMENTAL_ENV_VAR);
     crate::env::set_var("JCODE_HOME", temp.path());
     crate::env::set_var(auth::muse::EXPERIMENTAL_ENV_VAR, "1");
 
@@ -490,8 +492,8 @@ async fn complete_saved_muse_subscription_login_uses_code_only_path() {
 async fn cancelling_muse_subscription_login_during_polling_prevents_credential_persistence() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::TempDir::new().expect("temp dir");
-    let prev_home = std::env::var_os("JCODE_HOME");
-    let prev_opt_in = std::env::var_os(auth::muse::EXPERIMENTAL_ENV_VAR);
+    let prev_home = jcode_env::var_os("JCODE_HOME");
+    let prev_opt_in = jcode_env::var_os(auth::muse::EXPERIMENTAL_ENV_VAR);
     crate::env::set_var("JCODE_HOME", temp.path());
     crate::env::set_var(auth::muse::EXPERIMENTAL_ENV_VAR, "1");
 
@@ -557,8 +559,8 @@ async fn cancelling_muse_subscription_login_during_polling_prevents_credential_p
 async fn replacing_muse_subscription_login_during_polling_prevents_credential_persistence() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::TempDir::new().expect("temp dir");
-    let prev_home = std::env::var_os("JCODE_HOME");
-    let prev_opt_in = std::env::var_os(auth::muse::EXPERIMENTAL_ENV_VAR);
+    let prev_home = jcode_env::var_os("JCODE_HOME");
+    let prev_opt_in = jcode_env::var_os(auth::muse::EXPERIMENTAL_ENV_VAR);
     crate::env::set_var("JCODE_HOME", temp.path());
     crate::env::set_var(auth::muse::EXPERIMENTAL_ENV_VAR, "1");
 
@@ -628,8 +630,8 @@ async fn replacing_muse_subscription_login_during_polling_prevents_credential_pe
 async fn complete_scriptable_muse_subscription_login_fails_if_already_cancelled() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::TempDir::new().expect("temp dir");
-    let prev_home = std::env::var_os("JCODE_HOME");
-    let prev_opt_in = std::env::var_os(auth::muse::EXPERIMENTAL_ENV_VAR);
+    let prev_home = jcode_env::var_os("JCODE_HOME");
+    let prev_opt_in = jcode_env::var_os(auth::muse::EXPERIMENTAL_ENV_VAR);
     crate::env::set_var("JCODE_HOME", temp.path());
     crate::env::set_var(auth::muse::EXPERIMENTAL_ENV_VAR, "1");
 
@@ -667,7 +669,7 @@ async fn complete_scriptable_muse_subscription_login_fails_if_already_cancelled(
 #[tokio::test]
 async fn muse_device_login_slow_down_accumulates_delay_code_only() {
     let _guard = crate::storage::lock_test_env();
-    let prev_opt_in = std::env::var_os(auth::muse::EXPERIMENTAL_ENV_VAR);
+    let prev_opt_in = jcode_env::var_os(auth::muse::EXPERIMENTAL_ENV_VAR);
     crate::env::set_var(auth::muse::EXPERIMENTAL_ENV_VAR, "1");
 
     let poll_intervals = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -722,7 +724,7 @@ async fn muse_device_login_slow_down_accumulates_delay_code_only() {
 #[tokio::test]
 async fn muse_device_login_slow_down_accumulates_delay_challenge_loop() {
     let _guard = crate::storage::lock_test_env();
-    let prev_opt_in = std::env::var_os(auth::muse::EXPERIMENTAL_ENV_VAR);
+    let prev_opt_in = jcode_env::var_os(auth::muse::EXPERIMENTAL_ENV_VAR);
     crate::env::set_var(auth::muse::EXPERIMENTAL_ENV_VAR, "1");
 
     let poll_intervals = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -797,13 +799,13 @@ fn obtain_api_key_prefers_flag_then_env_var() {
 
     let var = "JCODE_TEST_LOGIN_KEY_FROM_ENV";
     // SAFETY: unique variable name only read by this test.
-    unsafe { std::env::set_var(var, " sk-env ") };
+    jcode_env::set_var(var, " sk-env ");
     let options = LoginOptions {
         openai_compatible_api_key_env: Some(var.into()),
         ..Default::default()
     };
     assert_eq!(obtain_api_key(&options, "Test").unwrap(), "sk-env");
-    unsafe { std::env::remove_var(var) };
+    jcode_env::remove_var(var);
     assert!(obtain_api_key(&options, "Test").is_err());
 
     let options = LoginOptions {
@@ -811,6 +813,24 @@ fn obtain_api_key_prefers_flag_then_env_var() {
         ..Default::default()
     };
     assert!(obtain_api_key(&options, "Test").is_err());
+}
+
+#[tokio::test]
+async fn antigravity_scriptable_login_is_explicitly_unsupported() {
+    let provider = crate::provider_catalog::resolve_login_provider("antigravity").unwrap();
+    let options = LoginOptions::default();
+    let begin = start_scriptable_login(provider, None, &options)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(begin.contains("does not support --print-auth-url"));
+    assert!(begin.contains("agy acp --login"));
+    let complete = complete_scriptable_login(provider, None, &options, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(complete.contains("does not support scriptable"));
+    assert!(complete.contains("agy acp --login"));
 }
 
 #[test]

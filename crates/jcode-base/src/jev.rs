@@ -182,7 +182,7 @@ fn configured_model_override(purpose: JevPurpose) -> Option<String> {
             crate::config::config().agents.voice_jev_model.clone(),
         ),
     };
-    resolve_model_override(std::env::var(env).ok(), configured)
+    resolve_model_override(jcode_env::var(env).ok(), configured)
 }
 
 fn resolve_model_override(
@@ -275,7 +275,7 @@ impl JevClient {
 
     fn resolve(purpose: JevPurpose) -> Result<(JevProvider, String, String, Option<String>)> {
         let selector = purpose.selector_with(
-            |key| std::env::var(key),
+            |key| jcode_env::var(key),
             || crate::config::config().agents.memory_jev_provider.clone(),
         )?;
         // Unlike the API-key helper, this does not consult registered
@@ -738,9 +738,9 @@ async fn read_response(
             .context(format!("Jev returned HTTP {}: {hint}", status.as_u16())));
     }
     ensure!(
-        !response
+        response
             .content_length()
-            .is_some_and(|length| length > limit as u64),
+            .is_none_or(|length| length <= limit as u64),
         "Jev response exceeds the bounded response size"
     );
     let mut bytes = Vec::new();

@@ -170,8 +170,8 @@ for line in sys.stdin:
 #[test]
 fn mcp_collision_manual_lifecycle_real_stdio() {
     const MARKER: &str = "JCODE_MCP_MANAGEMENT_TEST_CHILD";
-    if std::env::var_os(MARKER).is_none() {
-        if !std::process::Command::new("python3")
+    if jcode_env::var_os(MARKER).is_none() {
+        if !jcode_env::command("python3")
             .arg("--version")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -182,10 +182,10 @@ fn mcp_collision_manual_lifecycle_real_stdio() {
             return;
         }
         let home = tempfile::tempdir().unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut child = jcode_env::command(std::env::current_exe().unwrap());
         child.env_clear();
         for key in ["PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "SYSTEMROOT"] {
-            if let Some(value) = std::env::var_os(key) {
+            if let Some(value) = jcode_env::var_os(key) {
                 child.env(key, value);
             }
         }
@@ -239,7 +239,8 @@ fn mcp_collision_manual_lifecycle_real_stdio() {
             let listed = management.execute(serde_json::json!({"action":"list"}), ctx.clone()).await.unwrap();
             let discovered = management.execute(serde_json::json!({"action":"search"}), ctx.clone()).await.unwrap();
             let discovered: Value = serde_json::from_str(&discovered.output).unwrap();
-            assert_eq!(discovered.as_array().unwrap().len(), 2);
+            assert_eq!(discovered["matches"].as_array().unwrap().len(), 2);
+            assert_eq!(discovered["total"], 2);
             for (index, alias) in aliases.iter().enumerate() {
                 assert!(listed.output.contains(alias));
                 let output = registry.execute(alias, serde_json::json!({"token":"marker"}), ctx.clone()).await.unwrap();

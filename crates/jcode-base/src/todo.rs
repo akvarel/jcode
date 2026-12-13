@@ -7,6 +7,9 @@ use std::path::PathBuf;
 
 pub use jcode_todo_policy::*;
 
+#[path = "todo_handoff.rs"]
+pub mod handoff;
+
 use jcode_todo_policy::store::{TodoFile, TodoReviewState, todo_file_path};
 
 #[cfg(test)]
@@ -277,7 +280,7 @@ mod tests {
     #[test]
     fn gate_observations_round_trip_and_clear() {
         let _guard = crate::storage::lock_test_env();
-        let previous_home = std::env::var_os("JCODE_HOME");
+        let previous_home = jcode_env::var_os("JCODE_HOME");
         let dir = tempfile::TempDir::new().expect("tempdir");
         crate::env::set_var("JCODE_HOME", dir.path());
 
@@ -322,7 +325,7 @@ mod tests {
     #[test]
     fn gate_observation_log_is_capped() {
         let _guard = crate::storage::lock_test_env();
-        let previous_home = std::env::var_os("JCODE_HOME");
+        let previous_home = jcode_env::var_os("JCODE_HOME");
         let dir = tempfile::TempDir::new().expect("tempdir");
         crate::env::set_var("JCODE_HOME", dir.path());
 
@@ -355,6 +358,7 @@ mod tests {
             completion_confidence: None,
             confidence_history: Vec::new(),
             blocked_by: Vec::new(),
+            step_blocker: None,
             requires_user_auth: None,
             waiting_reason: None,
             waiting_on: Vec::new(),
@@ -367,7 +371,7 @@ mod tests {
     #[test]
     fn long_session_review_is_private_durable_and_one_shot() {
         let _guard = storage::lock_test_env();
-        let previous_home = std::env::var_os("JCODE_HOME");
+        let previous_home = jcode_env::var_os("JCODE_HOME");
         let dir = tempfile::TempDir::new().expect("tempdir");
         crate::env::set_var("JCODE_HOME", dir.path());
         let session = "long-review-one-shot";
@@ -406,7 +410,7 @@ mod tests {
     #[test]
     fn plan_intent_fields_round_trip_through_storage() {
         let _guard = crate::storage::lock_test_env();
-        let previous_home = std::env::var_os("JCODE_HOME");
+        let previous_home = jcode_env::var_os("JCODE_HOME");
         let dir = tempfile::TempDir::new().expect("tempdir");
         crate::env::set_var("JCODE_HOME", dir.path());
 
@@ -485,8 +489,8 @@ pub fn link_worker_lane(coordinator: &str, worker: &str, lane: &str) -> Result<V
     for session in [coordinator, worker] {
         let mut links = load_lane_links(session);
         links.retain(|existing| {
-            !(existing.lane == link.lane && existing.coordinator == link.coordinator)
-                && !(session == worker && existing.worker == worker)
+            !(existing.lane == link.lane && existing.coordinator == link.coordinator
+                || session == worker && existing.worker == worker)
         });
         links.push(link.clone());
         save_lane_links(session, &links)?;
@@ -634,7 +638,7 @@ mod lane_sync_tests {
     #[test]
     fn launched_lane_mirrors_both_ways_through_real_todo_files() {
         let _guard = crate::storage::lock_test_env();
-        let previous_home = std::env::var_os("JCODE_HOME");
+        let previous_home = jcode_env::var_os("JCODE_HOME");
         let dir = tempfile::tempdir().unwrap();
         crate::env::set_var("JCODE_HOME", dir.path());
 
@@ -665,6 +669,7 @@ mod lane_sync_tests {
             content: "add lexer tests".into(),
             status: "pending".into(),
             priority: "high".into(),
+            step_blocker: None,
             requires_user_auth: None,
             waiting_reason: None,
             waiting_on: vec!["fox-new-task".into()],
@@ -734,7 +739,7 @@ mod lane_sync_tests {
     #[test]
     fn worker_replacement_save_persists_assigned_lane_and_phase_on_both_sides() {
         let _guard = crate::storage::lock_test_env();
-        let previous_home = std::env::var_os("JCODE_HOME");
+        let previous_home = jcode_env::var_os("JCODE_HOME");
         let dir = tempfile::tempdir().unwrap();
         crate::env::set_var("JCODE_HOME", dir.path());
 

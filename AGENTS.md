@@ -39,6 +39,72 @@
   test, and integrate that contribution regardless of author status. Do not pull
   in unrelated branches or merge a PR without user authorization.
 
+## Fork Strategy (akvarel/jcode)
+
+This is a **fork** of [1jehuang/jcode](https://github.com/1jehuang/jcode) maintained as
+`akvarel/jcode`. Integrate stable upstream releases on versioned `update/jcode-*`
+branches using a merge that preserves fork and upstream ancestry. Never force-push
+or write a protected branch as part of an ordinary update request.
+
+### CI/CD
+
+The release-publishing workflow remains removed. Retain existing CI and run
+`scripts/check_guardrails.sh` locally before installing. This fork does not publish
+releases to Homebrew, AUR, or GitHub Releases as part of local updates.
+
+Build and install with `scripts/install_release.sh --fast` from a clean commit.
+
+Start every future fork update from the last deployed integration commit and
+merge the upstream release into a new integration branch. The coordinator
+plan-before-execution and scoped `--plan-ref`/standalone handoff are required
+fork behavior, anchored at `d62f104db`. The release installer refuses a source
+revision without that ancestor. Run the intake, failover, todo policy, swarm
+handoff and CLI reference regression tests on every integration, including
+when resolving conflicts. Do not replace the fork branch with upstream or
+bypass the release check.
+The legacy `~/.jcode/scripts/update-jcode-fork.sh` is not the update procedure:
+it performs protected-branch/force-push operations and uses obsolete install paths.
+
+### Upstream alignment (2026-09 review)
+
+Prefer upstream implementations when they cover the same pain; do not carry
+competing fork code:
+
+- **Dropped** (superseded upstream): `Expose headless session API`,
+  `Make state module public` — nothing consumed them, and programmatic use
+  should go through `crates/jcode-sdk` (session launch, `wake_mode`,
+  externally managed wake requests, session context forking).
+- **Keep** (unique value, no upstream equivalent): external memory enrichment
+  (graphify/vault/pgvector, `JCODE_MEMORY_VAULT_ROOT`) — `ohagent-memory`
+  depends on `jcode-base` directly; durable orchestration watchdog;
+  scalable deferred MCP discovery; OrcaRouter wiring (complements the
+  upstream catalog profile).
+- **Keep** (complementary healing): MCP pooled-client reconnect after a dead
+  process — upstream prevents dead clients in the pool, ours reconnects the
+  surviving ones.
+- **Keep** (still required): `NotifySession` as lightweight control request —
+  upstream's externally managed wake requests target SDK-launched sessions,
+  not the ambient scheduler's internal `Client::connect()` path.
+- Before adding a fork-only fix, check whether upstream already solved the
+  same pain (grep `git log upstream/master`).
+
+### Updating from upstream
+
+Follow the integration evidence in `docs/FORK_UPDATE_V0.97.0.md` and subsequent
+versioned update records. Verify the latest stable release, preserve custom
+behavior with regressions, and update the ohAgent submodule on a task branch.
+Use `JCODE_SKIP_SERVER_RELOAD=1` when installation must not interrupt active work,
+then activate through the supported graceful reload path at a safe boundary.
+
+### Submodule in ohAgent
+
+This repo is a git submodule of `orangehat/ohAgent` at `ohAgent/jcode/`.
+After updating the fork, update the submodule pointer:
+```bash
+cd /sharedssd/git/orangehat/ohAgent
+git add jcode
+git commit -m "chore: update jcode submodule to <hash>"
+```
 ## Provider model discovery
 
 - Model arrays are offline fallbacks, not release allowlists. Providers with a
@@ -72,7 +138,10 @@ For synthetic prompts and streaming/CPU/power benchmarks, set a dedicated
 `JCODE_HOME` and `JCODE_TEST_SESSION=1` for both the server and its clients,
 in addition to using a unique `--socket`. A private socket alone isolates the
 daemon, not persisted sessions. Never run synthetic benchmark prompts against
-the user's normal session storage.
+the user's normal session storage. On Unix, also give the server and clients the
+same private `TMPDIR`: background task status and output use the OS temp
+folder (`$TMPDIR/jcode-bg-tasks`), not `JCODE_HOME`. Without this, an isolated
+benchmark and the regular daemon can see each other's background tasks.
 
 `cargo build` alone proves nothing about behavior. `jcode run` and interactive
 sessions are served by the long-lived daemon at
@@ -86,8 +155,17 @@ run your build against its own socket:
 
 ```bash
 cargo build --profile selfdev
-./target/selfdev/jcode run --no-update --socket /run/user/1000/jcode-mytest.sock '<prompt>'
+(
+  root=$(mktemp -d) || exit 1
+  export JCODE_HOME="$root/home" TMPDIR="$root/tmp" JCODE_TEST_SESSION=1
+  mkdir -m 700 "$JCODE_HOME" "$TMPDIR" || exit 1
+  printf 'Isolated run directory: %s\n' "$root"
+  ./target/selfdev/jcode run --no-update --socket "$root/server.sock" '<prompt>'
+)
 ```
+
+Remove the printed directory only after the isolated daemon and its background
+tasks have stopped and you no longer need their output.
 
 Two things that waste time otherwise:
 

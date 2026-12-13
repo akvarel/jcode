@@ -159,7 +159,10 @@ async fn unified_mcp_hides_alias_schemas_but_preserves_execution() {
         .execute("mcp_search", json!({}), ctx.clone())
         .await
         .unwrap();
-    assert_eq!(unified.output, "[]");
+    assert_eq!(
+        serde_json::from_str::<Value>(&unified.output).unwrap(),
+        json!({"matches": [], "total": 0, "offset": 0, "limit": 10, "has_more": false})
+    );
     assert_eq!(unified.output, legacy.output);
     assert_eq!(unified.metadata, legacy.metadata);
     for (name, input) in [("mcp", json!({"action":"call"})), ("mcp_call", json!({}))] {
@@ -300,93 +303,70 @@ fn mcp_call_dynamic_arguments_remain_ineligible_for_openai_strict_mode() {
     );
 }
 
-#[test]
-fn search_name_matches_beat_description_matches() {
-    let terms = vec!["calendar".to_string()];
-    assert_eq!(
-        match_rank(
-            &terms,
-            "mcp__g__calendar_events",
-            "g",
-            "calendar_events",
-            ""
-        ),
-        Some(MatchRank::Name)
-    );
-    assert_eq!(
-        match_rank(
-            &terms,
-            "mcp__rho__get_card",
-            "rho",
-            "get_card",
-            "resets on calendar boundaries"
-        ),
-        Some(MatchRank::Description)
-    );
-    assert_eq!(match_rank(&terms, "mcp__x__y", "x", "y", "nothing"), None);
-    // Every term must match, in any field.
-    let terms = vec!["gmail".to_string(), "send".to_string()];
-    assert_eq!(
-        match_rank(&terms, "mcp__g__gmail_send", "g", "gmail_send", ""),
-        Some(MatchRank::Name)
-    );
-    assert_eq!(
-        match_rank(&terms, "mcp__g__gmail_read", "g", "gmail_read", ""),
-        None
-    );
-    // An empty query lists everything.
-    assert_eq!(match_rank(&[], "a", "b", "c", ""), Some(MatchRank::Name));
-}
+// Ranked, paginated discovery is covered by mcp/search.rs tests.
 
 #[test]
-fn search_descriptions_are_clipped() {
-    assert_eq!(clip_description("  short  ", 10), "short");
-    let long = "é".repeat(500);
-    let clipped = clip_description(&long, 400);
-    assert_eq!(clipped.chars().count(), 401);
-    assert!(clipped.ends_with('…'));
+fn mcp_search_tool_references_equal_paginated_match_names() {
+    let catalog = ["alpha", "beta", "gamma"]
+        .into_iter()
+        .map(|name| {
+            (
+                "srv".to_string(),
+                crate::mcp::McpToolDef {
+                    name: name.to_string(),
+                    description: Some(format!("{name} search tool")),
+                    input_schema: json!({"type": "object"}),
+                },
+                format!("srv_{name}"),
+            )
+        })
+        .collect();
+    let page = search::search_tools(
+        catalog,
+        search::SearchOptions {
+            server: None,
+            query: Some("search".to_string()),
+            limit: 2,
+            offset: 0,
+            include_schema: false,
+        },
+    );
+    assert_eq!(page.total, 3);
+    assert_eq!(page.matches.len(), 2);
+    let output = mcp_search_output(&page).expect("search output renders");
+    let expected: Vec<&str> = page.matches.iter().map(|m| m.name.as_str()).collect();
+    let metadata = output.metadata.as_ref().expect("tool_references metadata");
+    let references = metadata["tool_references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(references, expected);
 }
 
-fn search_result(n: usize, description_chars: usize) -> McpSearchResult {
-    McpSearchResult {
-        name: format!("mcp__s__tool_{n}"),
-        server: "s".into(),
-        tool: format!("tool_{n}"),
-        description: "d".repeat(description_chars),
-        input_schema: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
-    }
-}
-
-#[test]
-fn search_results_fit_the_budget_adaptively() {
-    // Small results come back whole, long descriptions included.
-    let small = vec![search_result(0, 2_000)];
-    let (out, detailed) =
-        fit_search_results(&small, SEARCH_TOKEN_BUDGET).expect("serializable search results");
-    assert_eq!(detailed, 1);
-    assert!(out.contains(&"d".repeat(2_000)));
-
-    // Moderately over budget: every match keeps its schema, descriptions shrink.
-    let medium: Vec<_> = (0..10).map(|n| search_result(n, 4_000)).collect();
-    let (out, detailed) =
-        fit_search_results(&medium, SEARCH_TOKEN_BUDGET).expect("serializable search results");
-    assert_eq!(detailed, 10);
-    assert!(jcode_core::util::estimate_tokens(&out) <= SEARCH_TOKEN_BUDGET);
-    assert!(!out.contains("more matches"));
-
-    // Far over budget: leading matches keep detail, the rest are named.
-    let large: Vec<_> = (0..400).map(|n| search_result(n, 1_000)).collect();
-    let (out, detailed) =
-        fit_search_results(&large, SEARCH_TOKEN_BUDGET).expect("serializable search results");
-    assert!(detailed > 0 && detailed < 400, "{detailed}");
-    assert!(out.contains(&format!("{} more matches", 400 - detailed)));
-    assert!(out.contains("mcp__s__tool_399"));
-    assert!(jcode_core::util::estimate_tokens(&out) <= SEARCH_TOKEN_BUDGET + 2_000);
-
-    // Opting in returns everything.
-    let (_, detailed) =
-        fit_search_results(&large, usize::MAX).expect("serializable search results");
-    assert_eq!(detailed, 400);
+#[tokio::test]
+async fn mcp_search_times_out_when_manager_lifecycle_lock_is_stuck() {
+    let manager = Arc::new(RwLock::new(McpManager::with_config(
+        crate::mcp::McpConfig::default(),
+    )));
+    let tool = McpSearchTool::new(manager.clone());
+    let held_write_lock = manager.write().await;
+    let started = tokio::time::Instant::now();
+    let error = tool
+        .execute(json!({"query": "drive"}), create_test_context())
+        .await
+        .expect_err("discovery must fail fast instead of waiting forever");
+    let elapsed = started.elapsed();
+    drop(held_write_lock);
+    assert!(
+        error.to_string().contains("did not respond within 500ms"),
+        "{error:#}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "discovery timed out too late: {elapsed:?}"
+    );
 }
 
 #[tokio::test]

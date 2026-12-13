@@ -997,13 +997,42 @@ impl MemoryManager {
 
     /// Recall directly through Jev. The legacy `max_candidates` argument now
     /// limits output, not the input pool: old memories must remain discoverable.
+    ///
+    /// External enrichment (graphify, vault, pgvector) is folded into the same
+    /// fail-closed Jev selection as scoped local memories, so an external hit is
+    /// never injected unjudged and no parallel sidecar judge is used.
     pub async fn get_relevant_for_context(
         &self,
         context: &str,
         max_candidates: usize,
     ) -> Result<Vec<MemoryEntry>> {
+        if max_candidates == 0 || context.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let external = crate::memory_external::enrich_context(context).await;
+        if external.is_empty() {
+            return Ok(
+                crate::memory_jev::recall(self, context, max_candidates, MemoryScope::All)
+                    .await?
+                    .into_iter()
+                    .map(|(entry, _)| entry)
+                    .collect(),
+            );
+        }
+
+        let mut candidates = crate::memory_jev::collect_scoped(self, MemoryScope::All)?;
+        let local_count = candidates.len();
+        candidates.extend(external);
+        crate::logging::info(&format!(
+            "Memory enrichment: added {} external candidate(s) to {} jcode memories",
+            candidates.len() - local_count,
+            local_count,
+        ));
+
+        let client = crate::jev::JevClient::new()?;
         Ok(
-            crate::memory_jev::recall(self, context, max_candidates, MemoryScope::All)
+            crate::memory_jev::select(&client, context, candidates, max_candidates)
                 .await?
                 .into_iter()
                 .map(|(entry, _)| entry)
@@ -1154,10 +1183,31 @@ impl MemoryManager {
                 return Err(error);
             }
         };
-        let entries: Vec<_> = entries
+        let mut entries: Vec<_> = entries
             .into_iter()
             .filter(|entry| entry.active && !is_memory_injected(session_id, &entry.id))
             .collect();
+        // External enrichment (graphify, vault, pgvector) joins the same
+        // fail-closed Jev selection as local memories, so an external hit is
+        // judged like any other candidate instead of going through a parallel
+        // sidecar path. Storage and per-session dedup stay local.
+        let external = crate::memory_external::enrich_context(query).await;
+        if !external.is_empty() {
+            let local_count = entries.len();
+            entries.extend(
+                external
+                    .into_iter()
+                    .filter(|entry| entry.active && !is_memory_injected(session_id, &entry.id)),
+            );
+            crate::logging::info(&format!(
+                "Memory enrichment: added {} external candidate(s) to {} jcode memories",
+                entries.len() - local_count,
+                local_count,
+            ));
+        }
+        // Upstream's local relevance prefilter runs after enrichment so the
+        // merged candidate set (local + external) is narrowed together before
+        // the fail-closed Jev judgement below.
         let entries = prefilter_for_jev(entries, query);
         pipeline_update(|p| {
             p.search = StepStatus::Done;

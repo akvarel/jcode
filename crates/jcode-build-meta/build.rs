@@ -1,3 +1,7 @@
+// Build scripts read cargo-provided env directly; the jcode_env overlay is a
+// runtime concept and is not a dependency here.
+#![allow(clippy::disallowed_methods)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -128,6 +132,7 @@ fn main() {
     // Set environment variables for compilation
     println!("cargo:rustc-env=JCODE_GIT_HASH={}", git_hash);
     println!("cargo:rustc-env=JCODE_GIT_DATE={}", git_date);
+    println!("cargo:rustc-env=JCODE_GIT_DIRTY={}", u8::from(dirty));
     println!("cargo:rustc-env=JCODE_VERSION={}", version);
     println!("cargo:rustc-env=JCODE_SEMVER={}", build_semver);
     println!("cargo:rustc-env=JCODE_BASE_SEMVER={}", base_semver);

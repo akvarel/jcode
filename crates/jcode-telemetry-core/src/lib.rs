@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 use jcode_logging as logging;
 use jcode_storage as storage;
 mod concurrency;
@@ -17,7 +18,7 @@ mod state_support;
 mod usage_outbox;
 use chrono::{DateTime, NaiveDate, Utc};
 use jcode_usage_types::{
-    AuthEvent, DiscoveryEvent, ErrorCounts, FeedbackEvent, InstallEvent, OnboardingStepEvent,
+    AuthEvent, ErrorCounts, FeedbackEvent, InstallEvent, OnboardingStepEvent,
     SessionLifecycleEvent, SessionStartEvent, TelemetryProjectProfile as ProjectProfile,
     TelemetryToolCategory as ToolCategory, TelemetryWorkflowCounts, TodoSessionEvent, TurnEndEvent,
     UpgradeEvent, UsageReportEvent, classify_telemetry_tool_category as classify_tool_category,
@@ -61,36 +62,23 @@ const BLOCKING_INSTALL_TIMEOUT: Duration = Duration::from_millis(1200);
 const BLOCKING_LIFECYCLE_TIMEOUT: Duration = Duration::from_millis(800);
 const BLOCKING_FIRST_PROMPT_TIMEOUT: Duration = Duration::from_millis(500);
 const TELEMETRY_SCHEMA_VERSION: u32 = 6;
-const DEFAULT_DISCOVERY_ENDPOINT: &str = "https://api.jcode.sh/v1/discovery";
 #[cfg(not(test))]
 static TELEMETRY_PERMANENTLY_REJECTED: AtomicBool = AtomicBool::new(false);
 #[cfg(not(test))]
 static TELEMETRY_QUEUE_OVERFLOW_WARNED: AtomicBool = AtomicBool::new(false);
 #[cfg(not(test))]
-static TELEMETRY_BACKGROUND_SENDER: OnceLock<SyncSender<Value>> = OnceLock::new();
+static TELEMETRY_BACKGROUND_SENDER: OnceLock<Result<SyncSender<Value>, String>> = OnceLock::new();
 #[cfg(not(test))]
-static TRANSCRIPT_BACKGROUND_SENDER: OnceLock<SyncSender<Value>> = OnceLock::new();
+static TRANSCRIPT_BACKGROUND_SENDER: OnceLock<Result<SyncSender<Value>, String>> = OnceLock::new();
 #[cfg(not(test))]
-static TELEMETRY_HTTP_CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+static TELEMETRY_HTTP_CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
 #[cfg(test)]
 static TEST_EMITTED_PAYLOADS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
-#[derive(Debug, Clone)]
-pub struct DiscoveryTelemetry<'a> {
-    pub request_id: &'a str,
-    pub phase: &'a str,
-    pub category: Option<&'a str>,
-    pub selected_tool: Option<&'a str>,
-    pub outcome: &'a str,
-    pub failure_reason: Option<&'a str>,
-    pub http_status: Option<u16>,
-    pub latency_ms: u64,
-    pub response_bytes: Option<u64>,
-    pub result_count: Option<u32>,
-    pub query_present: bool,
-    pub reason_present: bool,
-    pub benchmark_run: bool,
-    pub endpoint: &'a str,
+#[derive(Debug, Clone, Copy)]
+enum DeliveryMode {
+    Background,
+    Blocking(Duration),
 }
 
 /// A distribution-safe numeric summary. Callers provide only scores, never the
@@ -439,12 +427,6 @@ impl TurnTelemetry {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum DeliveryMode {
-    Background,
-    Blocking(Duration),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TelemetryOptOutSource {
     Environment,
@@ -516,7 +498,7 @@ fn opt_out_marker_path() -> Option<std::path::PathBuf> {
 /// read-only in that case.
 pub fn opt_out_forced_by_env() -> bool {
     fn is_truthy(name: &str) -> bool {
-        std::env::var(name).is_ok_and(|value| {
+        jcode_env::var(name).is_ok_and(|value| {
             !matches!(
                 value.trim().to_ascii_lowercase().as_str(),
                 "" | "0" | "false" | "no" | "off"
@@ -615,7 +597,7 @@ pub fn content_sharing_enabled() -> bool {
     if !is_enabled() {
         return false;
     }
-    if std::env::var("JCODE_NO_TELEMETRY").is_ok() || std::env::var("DO_NOT_TRACK").is_ok() {
+    if jcode_env::var("JCODE_NO_TELEMETRY").is_ok() || jcode_env::var("DO_NOT_TRACK").is_ok() {
         return false;
     }
     share_content_marker_path()
@@ -836,60 +818,6 @@ pub fn record_feedback(text: &str) {
     };
     if let Ok(payload) = serde_json::to_value(&event) {
         let _ = send_payload(payload, DeliveryMode::Background);
-    }
-}
-
-/// Emit one completed discovery attempt. This intentionally excludes query and
-/// reason text, endpoint URLs, and all transcript content.
-pub fn record_discovery_event(data: DiscoveryTelemetry<'_>) {
-    if !is_enabled() {
-        return;
-    }
-    let Some(id) = get_or_create_id() else {
-        return;
-    };
-    let session_id = SESSION_STATE
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|state| state.session_id.clone()));
-    let (schema_version, build_channel, git_checkout, ci, from_cargo) = telemetry_envelope();
-    let event = DiscoveryEvent {
-        event_id: new_event_id(),
-        id,
-        session_id,
-        event: "discovery",
-        version: version(),
-        os: std::env::consts::OS,
-        arch: std::env::consts::ARCH,
-        request_id: sanitize_telemetry_label(data.request_id),
-        phase: sanitize_telemetry_label(data.phase),
-        category: data.category.map(sanitize_telemetry_label),
-        selected_tool: data.selected_tool.map(sanitize_telemetry_label),
-        outcome: sanitize_telemetry_label(data.outcome),
-        failure_reason: data.failure_reason.map(sanitize_telemetry_label),
-        http_status: data.http_status,
-        latency_ms: data.latency_ms,
-        response_bytes: data.response_bytes,
-        result_count: data.result_count,
-        query_present: data.query_present,
-        reason_present: data.reason_present,
-        benchmark_run: data.benchmark_run,
-        custom_endpoint: data.endpoint.trim_end_matches('/') != DEFAULT_DISCOVERY_ENDPOINT,
-        schema_version,
-        build_channel,
-        is_git_checkout: git_checkout,
-        is_ci: ci,
-        ran_from_cargo: from_cargo,
-    };
-    logging::debug(&format!(
-        "emitting telemetry discovery phase={} outcome={} request_id={}",
-        event.phase, event.outcome, event.request_id
-    ));
-    match serde_json::to_value(&event) {
-        Ok(payload) => {
-            send_payload(payload, DeliveryMode::Background);
-        }
-        Err(err) => logging::error(&format!("failed to serialize discovery telemetry: {err}")),
     }
 }
 
@@ -1158,6 +1086,24 @@ pub fn record_command_family(command: &str) {
 }
 
 #[cfg(not(test))]
+fn telemetry_http_client() -> Option<&'static reqwest::blocking::Client> {
+    match TELEMETRY_HTTP_CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .user_agent(jcode_provider_core::JCODE_USER_AGENT)
+            .build()
+            .map_err(|error| error.to_string())
+    }) {
+        Ok(client) => Some(client),
+        Err(error) => {
+            logging::warn(&format!(
+                "telemetry HTTP client initialization failed: {error}"
+            ));
+            None
+        }
+    }
+}
+
+#[cfg(not(test))]
 fn post_payload(payload: serde_json::Value, timeout: Duration) -> bool {
     if payload["event"] == "usage_report" && !is_enabled() {
         return false;
@@ -1170,12 +1116,9 @@ fn post_payload(payload: serde_json::Value, timeout: Duration) -> bool {
     }
     // Newer event types can reach an older worker that rejects them as unknown.
     // That must only drop the one payload, never disable all telemetry.
-    let client = TELEMETRY_HTTP_CLIENT.get_or_init(|| {
-        reqwest::blocking::Client::builder()
-            .user_agent(jcode_provider_core::JCODE_USER_AGENT)
-            .build()
-            .expect("telemetry HTTP client should build")
-    });
+    let Some(client) = telemetry_http_client() else {
+        return false;
+    };
     match client
         .post(telemetry_endpoint(&payload))
         .timeout(timeout)
@@ -1232,12 +1175,9 @@ fn post_payload_with_retry(payload: serde_json::Value, timeout: Duration) -> boo
 
 #[cfg(not(test))]
 fn post_transcript_payload(payload: serde_json::Value, timeout: Duration) -> bool {
-    let client = TELEMETRY_HTTP_CLIENT.get_or_init(|| {
-        reqwest::blocking::Client::builder()
-            .user_agent(jcode_provider_core::JCODE_USER_AGENT)
-            .build()
-            .expect("telemetry HTTP client should build")
-    });
+    let Some(client) = telemetry_http_client() else {
+        return false;
+    };
     match client
         .post(TRANSCRIPT_ENDPOINT)
         .timeout(timeout)
@@ -1317,24 +1257,38 @@ where
 }
 
 #[cfg(not(test))]
-fn background_sender() -> &'static SyncSender<Value> {
-    TELEMETRY_BACKGROUND_SENDER.get_or_init(|| {
+fn background_sender() -> Option<&'static SyncSender<Value>> {
+    match TELEMETRY_BACKGROUND_SENDER.get_or_init(|| {
         spawn_background_worker(BACKGROUND_QUEUE_CAPACITY, |payload| {
             let _ = post_payload_with_retry(payload, ASYNC_SEND_TIMEOUT);
             TELEMETRY_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
         })
-        .expect("telemetry background worker should start")
-    })
+        .map_err(|error| error.to_string())
+    }) {
+        Ok(sender) => Some(sender),
+        Err(error) => {
+            logging::warn(&format!(
+                "telemetry background worker initialization failed: {error}"
+            ));
+            None
+        }
+    }
 }
 
 #[cfg(not(test))]
-fn transcript_background_sender() -> &'static SyncSender<Value> {
-    TRANSCRIPT_BACKGROUND_SENDER.get_or_init(|| {
+fn transcript_background_sender() -> Option<&'static SyncSender<Value>> {
+    match TRANSCRIPT_BACKGROUND_SENDER.get_or_init(|| {
         spawn_background_worker(64, |payload| {
             let _ = post_transcript_payload(payload, ASYNC_SEND_TIMEOUT);
         })
-        .expect("transcript telemetry background worker should start")
-    })
+        .map_err(|error| error.to_string())
+    }) {
+        Ok(sender) => Some(sender),
+        Err(error) => {
+            logging::warn(&format!("transcript worker initialization failed: {error}"));
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1347,7 +1301,10 @@ fn send_transcript_payload(payload: Value) -> bool {
 
 #[cfg(not(test))]
 fn send_transcript_payload(payload: Value) -> bool {
-    match transcript_background_sender().try_send(payload) {
+    let Some(sender) = transcript_background_sender() else {
+        return false;
+    };
+    match sender.try_send(payload) {
         Ok(()) => true,
         Err(TrySendError::Full(_)) => {
             logging::warn("transcript upload queue is full; dropping transcript");
@@ -1388,8 +1345,11 @@ fn send_payload(mut payload: serde_json::Value, mode: DeliveryMode) -> bool {
                 return false;
             }
             logging::debug("queueing telemetry payload for background delivery");
+            let Some(sender) = background_sender() else {
+                return false;
+            };
             TELEMETRY_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
-            match background_sender().try_send(payload) {
+            match sender.try_send(payload) {
                 Ok(()) => {
                     TELEMETRY_QUEUE_OVERFLOW_WARNED.store(false, Ordering::Relaxed);
                     true

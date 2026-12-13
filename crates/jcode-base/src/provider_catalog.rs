@@ -235,14 +235,14 @@ pub fn resolve_openai_compatible_profile_selection(input: &str) -> Option<OpenAi
 }
 
 pub fn active_openai_compatible_display_name() -> Option<String> {
-    if let Ok(profile_name) = std::env::var("JCODE_NAMED_PROVIDER_PROFILE") {
+    if let Ok(profile_name) = jcode_env::var("JCODE_NAMED_PROVIDER_PROFILE") {
         let trimmed = profile_name.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
     }
 
-    if let Ok(namespace) = std::env::var("JCODE_OPENROUTER_CACHE_NAMESPACE") {
+    if let Ok(namespace) = jcode_env::var("JCODE_OPENROUTER_CACHE_NAMESPACE") {
         let trimmed = namespace.trim();
         if let Some(profile) = openai_compatible_profiles()
             .iter()
@@ -253,7 +253,7 @@ pub fn active_openai_compatible_display_name() -> Option<String> {
         }
     }
 
-    let api_base = std::env::var("JCODE_OPENROUTER_API_BASE")
+    let api_base = jcode_env::var("JCODE_OPENROUTER_API_BASE")
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
@@ -276,7 +276,7 @@ pub fn active_openai_compatible_display_name() -> Option<String> {
 
 pub fn runtime_provider_display_name(provider_name: &str) -> String {
     if provider_name.eq_ignore_ascii_case("openrouter") {
-        if let Ok(runtime_provider) = std::env::var("JCODE_RUNTIME_PROVIDER")
+        if let Ok(runtime_provider) = jcode_env::var("JCODE_RUNTIME_PROVIDER")
             && runtime_provider.trim().eq_ignore_ascii_case("azure-openai")
         {
             return "Azure OpenAI".to_string();
@@ -661,8 +661,22 @@ pub fn openai_compatible_profile_context_limit(profile_id: &str, model: &str) ->
 
     match profile_id.as_str() {
         "muse-subscription" if model == "muse-wonder-1.0" => Some(1_048_576),
-        "conifer" => conifer_context_limit(&model)
-            .or_else(|| jcode_provider_core::models::open_weight_family_context_limit(&model)),
+        // Conifer publishes an exact route table, so an unverified member of a
+        // route family Conifer documents must not silently inherit another
+        // route's window from the shared classifier: an unknown `grok-*` id, or
+        // the undocumented `nemotron-3-ultra-together` alias, would otherwise
+        // borrow DeepInfra's / generic grok window. Verified ids never reach the
+        // predicate because `conifer_context_limit` resolves them first, and
+        // families Conifer does not document keep the shared fallback (the
+        // conifer arm of `conifer_context_limits_match_public_catalog_snapshot`
+        // pins `kimi-k3` to it).
+        "conifer" => conifer_context_limit(&model).or_else(|| {
+            if conifer_may_use_shared_family_fallback(&model) {
+                jcode_provider_core::models::open_weight_family_context_limit(&model)
+            } else {
+                None
+            }
+        }),
         // The selected upstream model may vary. Use Jcode's conservative
         // compatible-provider context budget for the Belvedir auto router.
         "belvedir" if model == "auto" => Some(128_000),
@@ -702,6 +716,18 @@ fn conifer_context_limit(model: &str) -> Option<usize> {
     })
 }
 
+/// Whether the shared open-weight family classifier may be consulted for a
+/// model that Conifer's exact route table does not cover.
+///
+/// Conifer documents individual routes rather than whole families, so an
+/// unverified member of a documented family must not inherit a sibling route's
+/// window (issue #1274). Verified ids are resolved by `conifer_context_limit`
+/// before this predicate is consulted, and families Conifer does not document
+/// keep the shared fallback.
+pub fn conifer_may_use_shared_family_fallback(model: &str) -> bool {
+    !(model.starts_with("grok") || model.starts_with("nemotron-3"))
+}
+
 pub fn apply_openai_compatible_profile_env(profile: Option<OpenAiCompatibleProfile>) {
     apply_openai_compatible_profile_env_impl(profile, true);
 }
@@ -739,7 +765,7 @@ fn apply_openai_compatible_profile_env_impl(
     profile: Option<OpenAiCompatibleProfile>,
     respect_named_profile_lock: bool,
 ) {
-    if respect_named_profile_lock && std::env::var_os("JCODE_PROVIDER_PROFILE_ACTIVE").is_some() {
+    if respect_named_profile_lock && jcode_env::var_os("JCODE_PROVIDER_PROFILE_ACTIVE").is_some() {
         return;
     }
 
@@ -1132,17 +1158,17 @@ fn parse_bool_like(value: &str) -> bool {
 pub fn active_named_provider_profile_credential_source() -> Option<(String, String)> {
     // Presence of this var marks an active named profile (set by
     // `apply_named_provider_profile_env`).
-    let _profile_name = std::env::var("JCODE_NAMED_PROVIDER_PROFILE")
+    let _profile_name = jcode_env::var("JCODE_NAMED_PROVIDER_PROFILE")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())?;
 
-    let key_env = std::env::var("JCODE_OPENROUTER_API_KEY_NAME")
+    let key_env = jcode_env::var("JCODE_OPENROUTER_API_KEY_NAME")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "OPENROUTER_API_KEY".to_string());
-    let env_file = std::env::var("JCODE_OPENROUTER_ENV_FILE")
+    let env_file = jcode_env::var("JCODE_OPENROUTER_ENV_FILE")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -1159,7 +1185,7 @@ fn active_named_provider_profile_is_configured() -> Option<bool> {
     let (key_env, env_file) = active_named_provider_profile_credential_source()?;
 
     // A no-auth profile (localhost or explicit allow-no-auth) is configured.
-    if std::env::var("JCODE_OPENROUTER_ALLOW_NO_AUTH")
+    if jcode_env::var("JCODE_OPENROUTER_ALLOW_NO_AUTH")
         .map(|v| parse_bool_like(&v))
         .unwrap_or(false)
     {
@@ -1175,16 +1201,16 @@ pub fn configured_api_key_source(
     default_key: &str,
     default_file: &str,
 ) -> Option<(String, String)> {
-    if std::env::var_os(key_var).is_none() && std::env::var_os(file_var).is_none() {
+    if jcode_env::var_os(key_var).is_none() && jcode_env::var_os(file_var).is_none() {
         return None;
     }
 
-    let env_key = std::env::var(key_var)
+    let env_key = jcode_env::var(key_var)
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| default_key.to_string());
-    let file_name = std::env::var(file_var)
+    let file_name = jcode_env::var(file_var)
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -1209,7 +1235,7 @@ pub fn configured_api_key_source(
 }
 
 fn env_override(name: &str) -> Option<String> {
-    std::env::var(name)
+    jcode_env::var(name)
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())

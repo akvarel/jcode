@@ -12,8 +12,8 @@ pub use jcode_config_types::{
     NamedProviderConfig, NamedProviderModelConfig, NamedProviderType, NativeScrollbarConfig,
     NotificationsConfig, PowerConfig, ProviderCompactionConfig, ProviderConfig,
     ReasoningDisplayMode, ResumeOpenElsewhere, ResumeTimeMode, SafetyConfig, SessionConfig,
-    SessionPickerResumeAction, SponsorsConfig, SwarmSpawnMode, TerminalConfig, UpdateChannel,
-    WebSearchConfig, WebSearchEngine,
+    SessionPickerResumeAction, SwarmSpawnMode, TerminalConfig, UpdateChannel, WebSearchConfig,
+    WebSearchEngine,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -29,95 +29,7 @@ const CONFIG_CACHE_CHECK_INTERVAL: Duration = if cfg!(test) {
 };
 
 #[cfg(test)]
-#[test]
-fn kagi_websearch_documented_config_parses() {
-    let docs = include_str!("../../../docs/kagi-web-search.md");
-    let example = docs
-        .split("```toml\n")
-        .nth(1)
-        .unwrap()
-        .split("```")
-        .next()
-        .unwrap();
-    let config: Config = toml::from_str(example).unwrap();
-    assert_eq!(config.websearch.engine, WebSearchEngine::Kagi);
-    assert!(!config.websearch.native_enabled());
-    assert!(config.websearch.fallback_engines.is_empty());
-    assert_eq!(config.websearch.kagi_api_key_env, "KAGI_API_KEY");
-    let encoded = toml::to_string(&config.websearch).unwrap();
-    let decoded: WebSearchConfig = toml::from_str(&encoded).unwrap();
-    assert_eq!(decoded.engine, WebSearchEngine::Kagi);
-    assert_eq!(decoded.kagi_api_key_env, "KAGI_API_KEY");
-}
-
-#[cfg(test)]
-#[test]
-fn custom_websearch_config_toml_roundtrip() {
-    let input = r#"
-engine = "custom"
-prefer_native = false
-fallback_engines = []
-[custom]
-endpoint = "https://search.example.test/api"
-method = "POST"
-query_param = "search"
-count_param = "limit"
-params = { format = "json" }
-body = { options = { safe = true } }
-headers = { Accept = "application/json" }
-header_env = { Authorization = "SEARCH_AUTH" }
-results_pointer = "/data/hits"
-title_pointer = "/name"
-url_pointer = "/link"
-snippet_pointer = "/summary"
-"#;
-    let config: WebSearchConfig = toml::from_str(input).unwrap();
-    assert_eq!(config.engine, WebSearchEngine::Custom);
-    assert!(!config.native_enabled());
-    assert_eq!(
-        WebSearchEngine::parse("custom"),
-        Some(WebSearchEngine::Custom)
-    );
-    assert!(WebSearchEngine::Custom.is_local());
-    assert_eq!(WebSearchEngine::Custom.as_str(), "custom");
-    let encoded = toml::to_string(&config).unwrap();
-    let decoded: WebSearchConfig = toml::from_str(&encoded).unwrap();
-    assert_eq!(
-        serde_json::to_value(config).unwrap(),
-        serde_json::to_value(decoded).unwrap()
-    );
-    let no_count: CustomWebSearchConfig =
-        toml::from_str("endpoint = 'https://example.test'").unwrap();
-    assert!(no_count.count_param.is_none());
-    assert_eq!(no_count.method, CustomWebSearchMethod::Get);
-    assert!(WebSearchConfig::default().custom.is_none());
-}
-
-#[cfg(test)]
-#[test]
-fn agents_jev_models_parse_and_default_unset() {
-    let config: AgentsConfig = toml::from_str(
-        r#"
-memory_jev_model = "typesafe/jev-1.14"
-browser_jev_model = "typesafe/jev-1.14"
-voice_jev_model = "typesafe/jev-1.14"
-"#,
-    )
-    .unwrap();
-    assert_eq!(
-        config.memory_jev_model.as_deref(),
-        Some("typesafe/jev-1.14")
-    );
-    assert_eq!(
-        config.browser_jev_model.as_deref(),
-        Some("typesafe/jev-1.14")
-    );
-    assert_eq!(config.voice_jev_model.as_deref(), Some("typesafe/jev-1.14"));
-    let defaults = AgentsConfig::default();
-    assert!(defaults.memory_jev_model.is_none());
-    assert!(defaults.browser_jev_model.is_none());
-    assert!(defaults.voice_jev_model.is_none());
-}
+mod documented_examples_tests;
 
 const CONFIG_ENV_KEYS: &[&str] = &[
     "JCODE_HIBERNATION_IDLE_SECS",
@@ -241,6 +153,10 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "JCODE_ENABLE_MERMAID",
     "JCODE_MEMORY_MODEL",
     "JCODE_MEMORY_SIDECAR_ENABLED",
+    "JCODE_MEMORY_GRAPHIFY_ENABLED",
+    "JCODE_MEMORY_VAULT_ENABLED",
+    "JCODE_MEMORY_PGVECTOR_ENABLED",
+    "JCODE_MEMORY_VAULT_ROOT",
     "JCODE_PERSIST_MEMORY_INJECTIONS",
     "JCODE_MESSAGE_TIMESTAMPS",
     "JCODE_MODEL",
@@ -310,6 +226,7 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "JCODE_VOICE_INPUT_KEY",
     "JCODE_WEBSEARCH_ENGINE",
     "JCODE_WEBSEARCH_FALLBACK_ENGINES",
+    "JCODE_WAKE_MODE",
     "JCODE_WEBSEARCH_NATIVE_ALLOWED_DOMAINS",
     "JCODE_WEBSEARCH_NATIVE_BLOCKED_DOMAINS",
     "JCODE_WEBSEARCH_NATIVE_MAX_USES",
@@ -454,7 +371,7 @@ pub fn config() -> &'static Config {
     if let Some(reason) = reload_reason {
         crate::logging::info(&format!("CONFIG_RELOAD {}", reason));
         // A config reload can change config-derived system prompt sections
-        // (feature toggles, sponsors, ...), which legitimately invalidates the
+        // (feature toggles, ...), which legitimately invalidates the
         // KV cache prefix of warm sessions. Document it so a subsequent
         // harness-attributed cache miss is surfaced with this cause instead of
         // as an unexplained prompt mutation.
@@ -542,7 +459,7 @@ fn env_value_fingerprint(value: &str) -> String {
 }
 
 fn config_env_fingerprint() -> Vec<(String, String)> {
-    let mut values = std::env::vars_os()
+    let mut values = jcode_env::vars_os()
         .filter_map(|(key, value)| {
             let key = key.to_string_lossy().to_string();
             if CONFIG_ENV_KEYS.contains(&key.as_str()) {
@@ -646,6 +563,33 @@ mod cloud_config_tests {
     }
 }
 
+/// Optional compilation of retrieved Graphify context before memory injection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextCompressionConfig {
+    pub mode: ContextCompressionMode,
+    pub graph_token_budget: usize,
+    pub max_graph_items: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextCompressionMode {
+    #[default]
+    Off,
+    GraphCompact,
+}
+
+impl Default for ContextCompressionConfig {
+    fn default() -> Self {
+        Self {
+            mode: ContextCompressionMode::Off,
+            graph_token_budget: 1200,
+            max_graph_items: 24,
+        }
+    }
+}
+
 /// Main configuration struct
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -700,6 +644,8 @@ pub struct Config {
     /// Agent-specific model defaults
     pub agents: AgentsConfig,
 
+    pub context_compression: ContextCompressionConfig,
+
     /// Terminal window/pane spawning configuration
     pub terminal: TerminalConfig,
 
@@ -736,20 +682,32 @@ pub struct Config {
     /// Auto-judge configuration
     pub autojudge: AutoJudgeConfig,
 
-    /// Partner discovery configuration. Skipped when it matches the shipped
-    /// default so saving config never bakes today's default into the file (see
-    /// [`sponsors_is_default`]).
-    #[serde(skip_serializing_if = "sponsors_is_default")]
-    pub sponsors: SponsorsConfig,
-
     /// Global "launch a new jcode" hotkeys (macOS). Baked once by auto-import.
     pub launch_hotkeys: LaunchHotkeysConfig,
+
+    /// Self-development mode configuration (`[selfdev]`).
+    #[serde(default, skip_serializing_if = "SelfDevConfig::is_default")]
+    pub selfdev: SelfDevConfig,
 
     /// `[desktop.*]` tables owned by Jcode Desktop (voice, workspace,
     /// appearance, ...). The CLI never interprets them, but it must round-trip
     /// them verbatim so a CLI settings save never wipes Desktop preferences.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop: Option<toml::Table>,
+}
+
+/// Self-development mode configuration (`[selfdev]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelfDevConfig {
+    /// Enable maintainer-only self-dev workflow (prerelease publishing, Discord UI diffs, release notes).
+    pub maintainer: bool,
+}
+
+impl SelfDevConfig {
+    pub fn is_default(&self) -> bool {
+        !self.maintainer
+    }
 }
 
 /// Controls who owns autonomous wake execution.
@@ -817,6 +775,9 @@ pub enum McpToolsMode {
     Eager,
     /// Same as `Auto` (kept for existing configs).
     Deferred,
+    /// Use the fixed `mcp` search/call surface on every provider.
+    #[serde(rename = "on-demand")]
+    OnDemand,
 }
 
 impl McpToolsMode {
@@ -825,6 +786,7 @@ impl McpToolsMode {
             Self::Auto => "auto",
             Self::Eager => "eager",
             Self::Deferred => "deferred",
+            Self::OnDemand => "on-demand",
         }
     }
 
@@ -833,6 +795,7 @@ impl McpToolsMode {
             "auto" => Some(Self::Auto),
             "eager" => Some(Self::Eager),
             "deferred" => Some(Self::Deferred),
+            "on-demand" => Some(Self::OnDemand),
             _ => None,
         }
     }
@@ -1170,14 +1133,9 @@ mod env_overrides;
 mod tests;
 
 #[cfg(test)]
+#[path = "config_mcp_tests.rs"]
+mod mcp_tests;
+
+#[cfg(test)]
 #[path = "config_color_tests.rs"]
 mod color_tests;
-
-/// Whether integration discovery settings carry no information beyond the shipped
-/// default, so `[sponsors]` can be left out of written config files.
-///
-/// Explicit opt-ins must be serialized so unrelated preference saves cannot
-/// silently disable discovery on the next load.
-fn sponsors_is_default(sponsors: &SponsorsConfig) -> bool {
-    !sponsors.enabled && sponsors.endpoint == SponsorsConfig::default().endpoint
-}

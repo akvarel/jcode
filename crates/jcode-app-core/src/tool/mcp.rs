@@ -8,11 +8,23 @@ use crate::mcp::{ContentBlock, McpManager, McpServerConfig, dispatch_name};
 use crate::tool::{Tool, ToolContext, ToolOutput};
 use anyhow::Result;
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
+
+mod search;
+
+#[cfg(test)]
+#[path = "mcp_tests.rs"]
+mod upstream_tests;
+
+/// Discovery is a local catalog lookup and must never inherit a wedged MCP
+/// lifecycle lock. Actual server connections and tool calls have their own,
+/// longer timeouts.
+const MCP_SEARCH_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Deserialize)]
 struct McpSearchInput {
@@ -20,136 +32,16 @@ struct McpSearchInput {
     server: Option<String>,
     #[serde(default)]
     query: Option<String>,
+    #[serde(default)]
+    limit: usize,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default)]
+    include_schema: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct McpSearchResult {
-    name: String,
-    server: String,
-    tool: String,
-    description: String,
-    input_schema: Value,
-}
-
-/// Upper bound on definitions one `mcp_search` call loads into context via
-/// tool references, so an empty or broad query cannot pull in a whole catalog.
+/// Upper bound on definitions loaded through one deferred discovery result.
 const MAX_SEARCH_TOOL_REFERENCES: usize = 32;
-
-/// Token budget for one `mcp_search` result. Descriptions and schemas are
-/// fitted to it adaptively: a narrow query keeps everything, a broad one
-/// trims long descriptions first, then drops schemas for lower matches.
-const SEARCH_TOKEN_BUDGET: usize = 6_000;
-
-/// Shortest a description is clipped to when fitting the search budget.
-const MIN_SEARCH_DESCRIPTION_CHARS: usize = 120;
-
-/// Clip `text` to `max` chars on a char boundary, marking the cut.
-fn clip_description(text: &str, max: usize) -> String {
-    let text = text.trim();
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max).collect();
-    out.push('…');
-    out
-}
-
-/// How well a tool matches a search query. Name matches outrank description
-/// matches, so a query like "calendar" does not return every tool whose
-/// documentation merely mentions a calendar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum MatchRank {
-    Description,
-    Name,
-}
-
-fn match_rank(
-    query_terms: &[String],
-    name: &str,
-    server: &str,
-    tool: &str,
-    description: &str,
-) -> Option<MatchRank> {
-    if query_terms.is_empty() {
-        return Some(MatchRank::Name);
-    }
-    let names = format!("{name} {server} {tool}").to_ascii_lowercase();
-    if query_terms.iter().all(|term| names.contains(term.as_str())) {
-        return Some(MatchRank::Name);
-    }
-    let all = format!("{names} {}", description.to_ascii_lowercase());
-    query_terms
-        .iter()
-        .all(|term| all.contains(term.as_str()))
-        .then_some(MatchRank::Description)
-}
-
-/// Render search matches within `budget` tokens. Tries the loosest settings
-/// first: every match in full, then shorter descriptions, then full detail for
-/// only the leading matches with the rest listed by name. The first rendering
-/// that fits wins, so small results are never trimmed.
-fn fit_search_results(matches: &[McpSearchResult], budget: usize) -> Result<(String, usize)> {
-    use jcode_core::util::estimate_tokens;
-    let render = |detailed: usize, description_chars: Option<usize>| -> Result<String> {
-        let head: Vec<McpSearchResult> = matches[..detailed]
-            .iter()
-            .map(|m| McpSearchResult {
-                name: m.name.clone(),
-                server: m.server.clone(),
-                tool: m.tool.clone(),
-                description: description_chars.map_or_else(
-                    || m.description.clone(),
-                    |max| clip_description(&m.description, max),
-                ),
-                input_schema: m.input_schema.clone(),
-            })
-            .collect();
-        let mut out = serde_json::to_string(&head)?;
-        if detailed < matches.len() {
-            let rest: Vec<&str> = matches[detailed..]
-                .iter()
-                .map(|m| m.name.as_str())
-                .collect();
-            out.push_str(&format!(
-                "\n\n{} more matches (names only; search for one by name for its schema): {}",
-                rest.len(),
-                rest.join(", ")
-            ));
-        }
-        Ok(out)
-    };
-    let fits = |out: &String| estimate_tokens(out) <= budget;
-
-    let full = render(matches.len(), None)?;
-    if fits(&full) {
-        return Ok((full, matches.len()));
-    }
-    // Shorten descriptions progressively, keeping every schema.
-    let longest = matches
-        .iter()
-        .map(|m| m.description.chars().count())
-        .max()
-        .unwrap_or(0);
-    let mut chars = longest / 2;
-    while chars >= MIN_SEARCH_DESCRIPTION_CHARS {
-        let out = render(matches.len(), Some(chars))?;
-        if fits(&out) {
-            return Ok((out, matches.len()));
-        }
-        chars /= 2;
-    }
-    // Keep full detail for as many leading matches as fit.
-    let (mut lo, mut hi) = (0usize, matches.len());
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        if fits(&render(mid, Some(MIN_SEARCH_DESCRIPTION_CHARS))?) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    Ok((render(lo, Some(MIN_SEARCH_DESCRIPTION_CHARS))?, lo))
-}
 
 /// Fixed MCP discovery surface used when individual server definitions are deferred.
 pub struct McpSearchTool {
@@ -182,7 +74,7 @@ impl Tool for McpSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search available MCP tools by server, name, or description. Returns callable names and input schemas."
+        "Search and rank available MCP tools by server, name, or description. Returns a bounded compact page by default; set include_schema only for the shortlisted tools you may call."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -195,114 +87,116 @@ impl Tool for McpSearchTool {
                 },
                 "query": {
                     "type": "string",
-                    "description": "Optional case-insensitive name or description search."
+                    "description": "Optional natural-language name or description search."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 10,
+                    "description": "Maximum matches to return. Values above 50 are clamped."
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "Result offset for stable pagination."
+                },
+                "include_schema": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Include full input schemas only after narrowing to likely tools. Schema-bearing pages are capped at five matches."
                 }
             }
         })
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
-        let input_flags = input.clone();
         let params: McpSearchInput = serde_json::from_value(input)?;
         let server_filter = params
             .server
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        // Tokenize the optional query directly, avoiding a lowercased copy of
-        // the entire query and an artificial empty-query sentinel.
-        let query_terms: Vec<String> = params
+            .map(|server| server.trim().to_string())
+            .filter(|server| !server.is_empty());
+        let query = params
             .query
-            .iter()
-            .flat_map(|query| query.split_whitespace().map(str::to_ascii_lowercase))
-            .collect();
-        let manager = self.manager.read().await;
-        let catalog = manager.searchable_tools().await;
-        drop(manager);
+            .map(|query| query.trim().to_string())
+            .filter(|query| !query.is_empty());
+        let catalog = tokio::time::timeout(MCP_SEARCH_TIMEOUT, async {
+            let manager = self.manager.read().await;
+            manager.searchable_tools().await
+        })
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "MCP tool discovery did not respond within {}ms; retry after MCP server initialization or reload completes",
+                MCP_SEARCH_TIMEOUT.as_millis()
+            )
+        })?;
 
+        // Adopt upstream's collision-safe identities: the permission check must
+        // see the same alias the registry and SDK dispatch on, and the alias
+        // must survive ranking, pagination, and schema capping below.
         let names = crate::mcp::dispatch_names(&catalog);
-        let ranked: Vec<(MatchRank, McpSearchResult)> = catalog
+        let registry = self.registry.as_ref().and_then(|r| r.upgrade());
+        let catalog: Vec<(String, crate::mcp::McpToolDef, String)> = catalog
             .into_iter()
             .zip(names)
-            .filter_map(|((server, tool), name)| {
-                if server_filter.is_some_and(|wanted| wanted != server) {
-                    return None;
-                }
-                let legacy_name = dispatch_name(&server, &tool.name);
-                let allowed = self
-                    .registry
-                    .as_ref()
-                    .and_then(|r| r.upgrade())
-                    .map_or_else(
-                        || {
-                            super::session_mcp_alias_is_allowed(
-                                &ctx.session_id,
-                                &name,
-                                &legacy_name,
-                                "mcp_search",
-                            )
-                        },
-                        |r| {
-                            r.mcp_dispatch_is_allowed(
-                                &ctx.session_id,
-                                &server,
-                                &tool.name,
-                                &name,
-                                "mcp_search",
-                            )
-                        },
-                    );
-                if !allowed {
-                    return None;
-                }
-                let description = tool.description.as_deref().unwrap_or_default();
-                let rank = match_rank(&query_terms, &name, &server, &tool.name, description)?;
-                Some((
-                    rank,
-                    McpSearchResult {
-                        name,
-                        server,
-                        tool: tool.name,
-                        description: tool
-                            .description
-                            .unwrap_or_else(|| "MCP tool".to_string())
-                            .trim()
-                            .to_string(),
-                        input_schema: tool.input_schema,
+            .filter(|((server, tool), name)| {
+                let legacy_name = dispatch_name(server, &tool.name);
+                registry.as_ref().map_or_else(
+                    || {
+                        super::session_mcp_alias_is_allowed(
+                            &ctx.session_id,
+                            name,
+                            &legacy_name,
+                            "mcp_search",
+                        )
                     },
-                ))
+                    |r| {
+                        r.mcp_dispatch_is_allowed(
+                            &ctx.session_id,
+                            server,
+                            &tool.name,
+                            name,
+                            "mcp_search",
+                        )
+                    },
+                )
             })
+            .map(|((server, tool), name)| (server, tool, name))
             .collect();
-
-        // Name matches win. Description-only matches are noise once any tool
-        // matches by name, so they are dropped rather than ranked below.
-        let best = ranked.iter().map(|(rank, _)| *rank).max();
-        let matches: Vec<McpSearchResult> = ranked
-            .into_iter()
-            .filter(|(rank, _)| Some(*rank) == best)
-            .map(|(_, result)| result)
-            .collect();
-        let total = matches.len();
-        let budget = if super::accepts_large_output(&input_flags) {
-            usize::MAX
-        } else {
-            SEARCH_TOKEN_BUDGET
-        };
-        let (output, detailed) = fit_search_results(&matches, budget)?;
-
-        // Ask the agent to load the matched definitions natively. With
-        // provider-native deferred loading these become directly callable
-        // tools without changing the cached prompt prefix; other providers
-        // ignore the references and use `mcp action=call` with these schemas.
-        let references: Vec<&str> = matches[..detailed]
-            .iter()
-            .take(MAX_SEARCH_TOOL_REFERENCES)
-            .map(|m| m.name.as_str())
-            .collect();
-        Ok(ToolOutput::new(output)
-            .with_title(format!("MCP tools ({})", total))
-            .with_metadata(json!({ "tool_references": references })))
+        let page = search::search_tools(
+            catalog,
+            search::SearchOptions {
+                server: server_filter,
+                query,
+                limit: params.limit,
+                offset: params.offset,
+                include_schema: params.include_schema,
+            },
+        );
+        mcp_search_output(&page)
     }
+}
+
+/// Render a deferred MCP search page.
+///
+/// The ranked page is the tool result, and its native-loadable
+/// `tool_references` metadata is the page's match names capped exactly like the
+/// schemas, so the references always mirror the returned page. This is the one
+/// place that mapping is built, which keeps `mcp_search` and its regression
+/// test on the same code path.
+fn mcp_search_output(page: &search::SearchPage) -> Result<ToolOutput> {
+    let references: Vec<&str> = page
+        .matches
+        .iter()
+        .take(MAX_SEARCH_TOOL_REFERENCES)
+        .map(|m| m.name.as_str())
+        .collect();
+    let title = format!("MCP tools ({} of {})", page.matches.len(), page.total);
+    Ok(ToolOutput::new(serde_json::to_string_pretty(page)?)
+        .with_title(title)
+        .with_metadata(json!({ "tool_references": references })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -377,6 +271,10 @@ impl Tool for McpCallTool {
             .find(|((server, tool), _)| server == &params.server && tool.name == params.tool)
             .map(|(_, alias)| alias.as_str())
             .unwrap_or(&dispatched_name);
+        anyhow::ensure!(
+            super::creation_allows(&ctx.session_id, alias),
+            "MCP tool is not allowed by session creation policy"
+        );
         let allowed = self
             .registry
             .as_ref()
@@ -1188,7 +1086,3 @@ impl McpManagementTool {
         Ok(ToolOutput::new(output).with_title("MCP: Reloaded"))
     }
 }
-
-#[cfg(test)]
-#[path = "mcp_tests.rs"]
-mod tests;

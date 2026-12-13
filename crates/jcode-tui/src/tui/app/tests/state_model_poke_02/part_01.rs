@@ -255,9 +255,7 @@ fn test_handterm_native_scroll_client_roundtrips_over_socket() {
     let dir = tempfile::tempdir().expect("tempdir");
     let socket_path = dir.path().join("handterm-scroll.sock");
     let listener = UnixListener::bind(&socket_path).expect("bind unix listener");
-    unsafe {
-        std::env::set_var("HANDTERM_NATIVE_SCROLL_SOCKET", &socket_path);
-    }
+    jcode_env::set_var("HANDTERM_NATIVE_SCROLL_SOCKET", &socket_path);
 
     let mut client = super::handterm_native_scroll::HandtermNativeScrollClient::connect_from_env()
         .expect("native scroll client should connect from env");
@@ -299,9 +297,7 @@ fn test_handterm_native_scroll_client_roundtrips_over_socket() {
     app.progress_mouse_scroll_animation();
     assert_eq!(app.scroll_offset, 4);
 
-    unsafe {
-        std::env::remove_var("HANDTERM_NATIVE_SCROLL_SOCKET");
-    }
+    jcode_env::remove_var("HANDTERM_NATIVE_SCROLL_SOCKET");
 }
 
 #[test]
@@ -606,7 +602,7 @@ fn test_alt_g_opens_and_closes_commit_log_overlay() {
     // scrolling down one row would clamp back to 0.
     let repo = tempfile::tempdir().expect("tempdir");
     let git = |args: &[&str]| {
-        let status = std::process::Command::new("git")
+        let status = jcode_env::command("git")
             .current_dir(repo.path())
             .args([
                 "-c",
@@ -1172,10 +1168,11 @@ fn test_context_command_reports_session_context_snapshot() {
                 priority: "high".to_string(),
                 blocked_by: Vec::new(),
                 assigned_to: None,
-                confidence: Some(crate::todo::ConfidenceState::from_legacy_score(77)),
+                confidence: Some(crate::todo::ConfidenceState::Plausible),
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],
@@ -1260,7 +1257,7 @@ fn test_goals_show_suggestions_include_goal_ids() {
     let temp = tempfile::tempdir().expect("tempdir");
     let project = temp.path().join("repo");
     std::fs::create_dir_all(&project).expect("project dir");
-    let prev_home = std::env::var_os("JCODE_HOME");
+    let prev_home = jcode_env::var_os("JCODE_HOME");
     crate::env::set_var("JCODE_HOME", temp.path());
 
     let goal = crate::goal::create_goal(
@@ -1523,7 +1520,6 @@ fn test_agent_model_picker_inherit_row_uses_provider_default_when_inherited_mode
             .as_ref()
             .expect("agent model picker should open");
         let inherit_entry = picker.entries.first().expect("inherit row should exist");
-
         assert_eq!(inherit_entry.name, "use global default [session]");
         assert!(matches!(
             inherit_entry.action,

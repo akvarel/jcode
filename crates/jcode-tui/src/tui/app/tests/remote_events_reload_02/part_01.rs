@@ -24,6 +24,7 @@ fn test_remote_poke_defers_to_daemon_when_turn_is_in_progress() {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],
@@ -70,6 +71,7 @@ fn test_remote_poke_defers_to_daemon_when_turn_is_in_progress() {
                     completion_confidence: None,
                     confidence_history: Vec::new(),
                     waiting_reason: None,
+                    step_blocker: None,
                     requires_user_auth: None,
                     waiting_on: Vec::new(),
                 },
@@ -89,6 +91,7 @@ fn test_remote_poke_defers_to_daemon_when_turn_is_in_progress() {
                     completion_confidence: None,
                     confidence_history: Vec::new(),
                     waiting_reason: None,
+                    step_blocker: None,
                     requires_user_auth: None,
                     waiting_on: Vec::new(),
                 },
@@ -207,6 +210,7 @@ fn test_remote_interrupted_does_not_schedule_client_poke() {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],
@@ -726,6 +730,41 @@ fn test_handle_server_event_soft_interrupt_injected_combined_content_clears_comp
 }
 
 #[test]
+fn test_handle_server_event_soft_interrupt_injected_publishes_user_image_previews() {
+    let mut app = create_test_app();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let mut remote = crate::tui::backend::RemoteConnection::dummy();
+
+    app.track_pending_soft_interrupt_with_images(
+        11,
+        "check this [image 1]".to_string(),
+        vec![("image/png".to_string(), "ZmFrZS1pbWFnZQ==".to_string())],
+    );
+
+    app.handle_server_event(
+        crate::protocol::ServerEvent::SoftInterruptInjected {
+            content: "check this [image 1]".to_string(),
+            display_role: Some("user".to_string()),
+            point: "D".to_string(),
+            tools_skipped: None,
+            client_ids: Vec::new(),
+        },
+        &mut remote,
+    );
+
+    assert!(app.pending_soft_interrupts.is_empty());
+    assert!(app.pending_soft_interrupt_images.is_empty());
+    assert_eq!(app.remote_side_pane_images.len(), 1);
+    assert_eq!(app.remote_side_pane_images[0].media_type, "image/png");
+    assert_eq!(app.remote_side_pane_images[0].data, "ZmFrZS1pbWFnZQ==");
+    assert_eq!(
+        app.remote_side_pane_images[0].anchor,
+        Some(crate::session::RenderedImageAnchor::UserPrompt { ordinal: 0 })
+    );
+}
+
+#[test]
 fn test_handle_server_event_soft_interrupt_injected_unrelated_content_keeps_pending_previews() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -943,25 +982,27 @@ fn test_swarm_await_notification_inserts_only_compact_summary() {
 
 #[test]
 fn test_background_task_markdown_restores_delivery_role_if_role_was_lost() {
-    let _render_lock = scroll_render_test_lock();
-    let mut app = create_test_app();
-    app.set_centered(true);
+    with_temp_jcode_home(|| {
+        let _render_lock = scroll_render_test_lock();
+        let mut app = create_test_app();
+        app.set_centered(true);
 
-    app.push_display_message(DisplayMessage::user(
+        app.push_display_message(DisplayMessage::user(
         "**Background task** `594967sj63` · `Run jcode library tests afte` (`bash`) · ✗ failed · 1.0s · exit 124\n\n```text\n\n--- Command timed out after 1000ms ---\n```\n\n_Full output:_ `bg action=\"output\" task_id=\"594967sj63\"`",
     ));
 
-    let backend = ratatui::backend::TestBackend::new(80, 16);
-    let mut terminal = ratatui::Terminal::new(backend).expect("failed to create test terminal");
-    let text = render_and_snap(&app, &mut terminal);
+        let backend = ratatui::backend::TestBackend::new(80, 16);
+        let mut terminal = ratatui::Terminal::new(backend).expect("failed to create test terminal");
+        let text = render_and_snap(&app, &mut terminal);
 
-    assert!(
-        text.contains("Run jcode"),
-        "delivery entry missing:\n{text}"
-    );
-    assert_eq!(app.display_messages().len(), 1);
-    assert_eq!(app.display_messages()[0].role, "background_task");
-    assert_eq!(app.display_user_message_count(), 0);
+        assert!(
+            text.contains("Run jcode"),
+            "delivery entry missing:\n{text}"
+        );
+        assert_eq!(app.display_messages().len(), 1);
+        assert_eq!(app.display_messages()[0].role, "background_task");
+        assert_eq!(app.display_user_message_count(), 0);
+    });
 }
 
 #[test]

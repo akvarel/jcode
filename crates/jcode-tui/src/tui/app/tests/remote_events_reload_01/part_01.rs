@@ -912,10 +912,12 @@ fn test_handle_server_event_history_session_change_clears_pending_interleaves() 
 fn test_handle_post_connect_marker_without_reload_context_does_not_queue_selfdev_continuation() {
     let _guard = crate::storage::lock_test_env();
     let temp_home = tempfile::TempDir::new().expect("create temp home");
-    let prev_home = std::env::var_os("JCODE_HOME");
+    let prev_home = jcode_env::var_os("JCODE_HOME");
     crate::env::set_var("JCODE_HOME", temp_home.path());
 
     let mut app = create_test_app();
+    // Exercise reconnect handling independently of locally installed upgrades.
+    app.client_binary_mtime = None;
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _enter = rt.enter();
     let backend = ratatui::backend::TestBackend::new(80, 24);
@@ -954,10 +956,10 @@ fn test_handle_post_connect_marker_without_reload_context_does_not_queue_selfdev
     );
     assert!(app.reload_info.is_empty());
     assert!(
-        app.display_messages()
+        !app.display_messages()
             .iter()
             .any(|m| m.content.contains("✓ Reconnected successfully.")),
-        "reconnect success message should still be shown"
+        "routine reconnect success should stay out of the transcript"
     );
 
     if let Some(prev_home) = prev_home {
@@ -971,7 +973,7 @@ fn test_handle_post_connect_marker_without_reload_context_does_not_queue_selfdev
 fn test_handle_post_connect_defers_reload_followup_to_server_history_payload() {
     let _guard = crate::storage::lock_test_env();
     let temp_home = tempfile::TempDir::new().expect("create temp home");
-    let prev_home = std::env::var_os("JCODE_HOME");
+    let prev_home = jcode_env::var_os("JCODE_HOME");
     crate::env::set_var("JCODE_HOME", temp_home.path());
 
     let session_id = "session_hidden_reload_followup";
@@ -986,6 +988,8 @@ fn test_handle_post_connect_defers_reload_followup_to_server_history_payload() {
     .expect("save reload context");
 
     let mut app = create_test_app();
+    // Exercise reconnect handling independently of locally installed upgrades.
+    app.client_binary_mtime = None;
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _enter = rt.enter();
     let backend = ratatui::backend::TestBackend::new(80, 24);
@@ -1027,7 +1031,7 @@ fn test_handle_post_connect_defers_reload_followup_to_server_history_payload() {
 fn test_handle_post_connect_clears_deferred_dispatch_before_reload_followup() {
     let _guard = crate::storage::lock_test_env();
     let temp_home = tempfile::TempDir::new().expect("create temp home");
-    let prev_home = std::env::var_os("JCODE_HOME");
+    let prev_home = jcode_env::var_os("JCODE_HOME");
     crate::env::set_var("JCODE_HOME", temp_home.path());
 
     let session_id = "session_reload_deferred_dispatch";
@@ -1044,6 +1048,8 @@ fn test_handle_post_connect_clears_deferred_dispatch_before_reload_followup() {
     .expect("save reload context");
 
     let mut app = create_test_app();
+    // Exercise reconnect handling independently of locally installed upgrades.
+    app.client_binary_mtime = None;
     app.pending_queued_dispatch = true;
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _enter = rt.enter();
@@ -1094,7 +1100,7 @@ fn test_handle_post_connect_requests_client_reload_after_server_reload_even_with
 
     let _guard = crate::storage::lock_test_env();
     let temp_home = tempfile::TempDir::new().expect("create temp home");
-    let prev_home = std::env::var_os("JCODE_HOME");
+    let prev_home = jcode_env::var_os("JCODE_HOME");
     crate::env::set_var("JCODE_HOME", temp_home.path());
 
     let mut app = create_test_app();
@@ -1347,6 +1353,7 @@ fn test_remote_done_does_not_duplicate_daemon_pokes() {
                 completion_confidence: None,
                 confidence_history: Vec::new(),
                 waiting_reason: None,
+                step_blocker: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
             }],
@@ -1656,7 +1663,6 @@ fn test_reload_recovery_turn_runs_before_user_queued_followups() {
     let _guard = rt.enter();
     let mut remote = crate::tui::backend::RemoteConnection::dummy();
     remote.mark_history_loaded();
-
     // A user follow-up was queued before a mid-turn reload, and History
     // reports the turn was interrupted, so a recovery continuation is queued.
     app.queued_messages.push("queued before reload".to_string());

@@ -26,8 +26,8 @@ fn measure() -> (RoleAreas, RoleAdjacency) {
     // out of their role's family radius and left the adjacency graph nearly
     // empty (4 edges instead of the required 5+).
     jcode_tui_style::color::pin_truecolor_for_tests();
-    let mut area: BTreeMap<&'static str, u32> = BTreeMap::new();
-    let mut touches: BTreeMap<(&'static str, &'static str), u32> = BTreeMap::new();
+    let mut area = RoleAreas::new();
+    let mut touches = RoleAdjacency::new();
 
     // A few sizes, so layout-dependent widgets (wrapping, panes) contribute.
     for (width, height) in [(80u16, 24u16), (120, 40), (60, 20)] {

@@ -186,6 +186,7 @@ fn load_snapshot_with_background_dir(
         long_session_review_due: review.is_some_and(|state| state.is_due(chrono::Utc::now())),
         running_background_tasks,
         running_workers: Vec::new(),
+        sync_wait: None,
     }
 }
 
@@ -332,6 +333,7 @@ mod tests {
             details: Some("worker-authored details".into()),
             group: Some("server output reports".into()),
             stage: Some(9),
+            step_blocker: None,
             requires_user_auth: None,
             waiting_reason: None,
             waiting_on: vec!["worker-task".into()],
@@ -393,6 +395,7 @@ mod tests {
         let todo = crate::TodoItem {
             id: "validate".into(),
             status: "pending".into(),
+            step_blocker: None,
             requires_user_auth: None,
             waiting_reason: None,
             waiting_on: vec![

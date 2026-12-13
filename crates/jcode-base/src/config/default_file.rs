@@ -219,8 +219,8 @@ show_thinking = true
 # How to display reasoning/thinking content: "off", "full", or "current".
 #   off     - never show reasoning
 #   full    - keep every reasoning trace in the transcript
-#   current - show only the live reasoning; collapse it once the model commits
-#             an assistant message or runs a tool, then show the next one
+#   current - show only the current turn's thinking (anchored in place while
+#             reading, cleared on the next prompt and omitted on reload)
 # When unset, falls back to show_thinking (true => full, false => off).
 reasoning_display = "full"
 
@@ -486,8 +486,12 @@ disable_base_tools = false
 # survives: Claude and OpenAI (gpt-5.4+) load MCP tools natively as deferred
 # definitions; other providers use mcp action=search/call and learn
 # new tools' schemas from the transcript. "deferred" behaves like "auto".
+# "on-demand" always uses mcp action=search/call without advertising
+# per-server definitions, even when native deferred loading is supported.
 # "eager" sends every server tool definition in the tool list; adding a
 # server mid-session then invalidates the whole prompt cache.
+# Deferred search returns compact ranked pages (10 by default, max 50) and
+# only includes schemas when requested (max 5 schema-bearing matches).
 # Env overrides: JCODE_MCP_TOOLS. mcp_tools_token_threshold is ignored and
 # kept only so existing configs still parse.
 mcp_tools = "auto"
@@ -576,6 +580,8 @@ anthropic_retry_recoverable_rate_limits = true
 # Preserve earned resets while another approved pool route is ready (default: true).
 # Set false to redeem before account/provider failover instead.
 # auto_reset_only_when_no_routes = true
+# Optional: try routes below this priority first, then an earned reset, then remaining routes.
+# auto_reset_before_priority = 4
 cross_provider_failover = "countdown"
 # Copilot premium mode: "normal" (default), "one" (first msg only), "zero" (all free)
 # Set to "zero" if you have premium Copilot and want free requests
@@ -703,6 +709,36 @@ swarm_stall_after_secs = 600
 # memory_model = "gpt-5.6-luna"
 # Legacy memory_rerank_* and memory_embedding_* settings are accepted for
 # backwards compatibility, but have no effect on Jev recall.
+
+#
+# External memory enrichment sources (opt-in, default off).
+# When enabled, the memory pipeline queries these sources alongside jcode's
+# built-in memory store and injects relevant results into agent context.
+# All depend on external tools/scripts on this machine:
+#
+# Graphify codebase knowledge graph (requires `graphify` on $PATH):
+memory_graphify_enabled = false
+#
+# Obsidian vault notes under ~/vault/ (or agents.memory_vault_root if set):
+memory_vault_enabled = false
+#
+# Pgvector RAG search via /sharedssd/scripts/search_memory.py:
+memory_pgvector_enabled = false
+
+#
+# External memory enrichment sources (opt-in, default off).
+# When enabled, the memory pipeline queries these sources alongside jcode's
+# built-in memory store and injects relevant results into agent context.
+# All depend on external tools/scripts on this machine:
+#
+# Graphify codebase knowledge graph (requires `graphify` on $PATH):
+memory_graphify_enabled = false
+#
+# Obsidian vault notes under ~/vault/ (or agents.memory_vault_root if set):
+memory_vault_enabled = false
+#
+# Pgvector RAG search via /sharedssd/scripts/search_memory.py:
+memory_pgvector_enabled = false
 
 [terminal]
 # Without a hook, clients inside tmux automatically use a right-side pane.
@@ -978,16 +1014,6 @@ desktop_notifications = true
 # jade_relay_launch_enabled = false  # Allow cloud device commands to open headed local sessions.
 # jade_relay_launch_working_dir = "" # Optional default cwd for launched sessions.
 
-# [sponsors] # Legacy config section name retained for compatibility.
-# Integration discovery (disabled by default; set enabled = true to opt in).
-# When enabled, the agent gains an `integration_tools` tool listing third-party
-# developer tools from Jcode's hosted integration directory. These providers
-# have integrated with the agent to make setup and use seamless. Some providers
-# may share revenue with Jcode when a referred user becomes a customer, but
-# commercial relationships never influence recommendations.
-# See https://jcode.sh/discovery-tools
-# enabled = false
-# endpoint = "https://api.jcode.sh/v1/discovery"
 	"##;
 
         // Substitute platform-specific defaults from the keybinding registry.

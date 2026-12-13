@@ -85,4 +85,3 @@ pub fn normalized_session_search_text_matches(
         .count()
         >= query.min_term_matches
 }
-

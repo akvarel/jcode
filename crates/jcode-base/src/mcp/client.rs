@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 /// Shared communication handle for an MCP server.
@@ -65,6 +65,23 @@ pub fn request_timeout_for(config: &McpServerConfig) -> std::time::Duration {
 }
 
 impl McpHandle {
+    /// Test-only constructor: a handle that is not backed by any process.
+    #[cfg(test)]
+    pub(crate) fn new_dummy_for_tests(name: String) -> Self {
+        let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel::<String>(8);
+        Self {
+            name,
+            request_id: Arc::new(AtomicU64::new(1)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            closed: Arc::new(AtomicBool::new(false)),
+            writer_tx,
+            server_info: Arc::new(std::sync::RwLock::new(None)),
+            capabilities: Arc::new(std::sync::RwLock::new(ServerCapabilities::default())),
+            tools: Arc::new(std::sync::RwLock::new(Vec::new())),
+            request_timeout: DEFAULT_MCP_REQUEST_TIMEOUT,
+        }
+    }
+
     /// Send a request and wait for response
     pub async fn request(&self, method: &str, params: Option<Value>) -> Result<JsonRpcResponse> {
         let id = self.request_id.fetch_add(1, Ordering::SeqCst);
@@ -210,14 +227,14 @@ impl McpClient {
         // config. The long-lived jcode daemon contains provider credentials in
         // its process environment, and blindly inheriting them exposes those
         // credentials to every configured MCP executable (issue #771).
-        let inherited: HashMap<String, String> = std::env::vars().collect();
+        let inherited: HashMap<String, String> = jcode_env::vars().collect();
         let mut env = mcp_child_env(inherited, &config.env);
         let interactive = INTERACTIVE_CONNECT.try_with(|v| *v).unwrap_or(false);
         if !interactive {
             suppress_browser_launch(&mut env, &config.env);
         }
 
-        let mut command = Command::new(&config.command);
+        let mut command = jcode_env::tokio_command(&config.command);
         if !interactive {
             command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
         }
@@ -675,8 +692,10 @@ fn kill_process_group(child: &Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         // SAFETY: the child leads its own process group (process_group(0)).
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
+        if let Err(error) = jcode_sys::kill(-(pid as i32), libc::SIGKILL)
+            && error.raw_os_error() != Some(libc::ESRCH)
+        {
+            crate::logging::warn(&format!("Cannot terminate MCP process group: {error}"));
         }
     }
     #[cfg(not(unix))]

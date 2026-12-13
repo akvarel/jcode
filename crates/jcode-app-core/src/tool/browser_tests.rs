@@ -489,59 +489,64 @@ fn hidden_dom_helpers_remain_compatible_with_existing_callers() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn readiness_does_not_trust_a_stale_setup_marker() {
+#[test]
+fn readiness_does_not_trust_a_stale_setup_marker() {
     use std::os::unix::fs::PermissionsExt;
 
     let _guard = jcode_base::storage::lock_test_env();
-    let prev_home = std::env::var_os("JCODE_HOME");
-    let prev_autolaunch = std::env::var_os("JCODE_BROWSER_AUTOLAUNCH");
-    let temp = tempfile::TempDir::new().expect("create temp dir");
-    jcode_base::env::set_var("JCODE_HOME", temp.path());
-    let prev_auto_update = std::env::var_os("JCODE_BROWSER_AUTO_UPDATE");
-    // Keep the test hermetic: never launch a real Firefox or query GitHub.
-    jcode_base::env::set_var("JCODE_BROWSER_AUTOLAUNCH", "0");
-    jcode_base::env::set_var("JCODE_BROWSER_AUTO_UPDATE", "0");
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    runtime.block_on(async {
+        let prev_home = jcode_env::var_os("JCODE_HOME");
+        let prev_autolaunch = jcode_env::var_os("JCODE_BROWSER_AUTOLAUNCH");
+        let prev_auto_update = jcode_env::var_os("JCODE_BROWSER_AUTO_UPDATE");
+        let temp = tempfile::TempDir::new().expect("create temp dir");
+        jcode_base::env::set_var("JCODE_HOME", temp.path());
+        // Keep the test hermetic: never launch a real Firefox or query GitHub.
+        jcode_base::env::set_var("JCODE_BROWSER_AUTOLAUNCH", "0");
+        jcode_base::env::set_var("JCODE_BROWSER_AUTO_UPDATE", "0");
 
-    let browser_dir = temp.path().join("browser");
-    std::fs::create_dir_all(&browser_dir).expect("create browser dir");
-    let browser = browser_dir.join("browser");
-    std::fs::write(&browser, "#!/bin/sh\nexit 1\n").expect("write fake browser");
-    let mut perms = std::fs::metadata(&browser)
-        .expect("stat fake browser")
-        .permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&browser, perms).expect("chmod fake browser");
-    std::fs::write(browser_dir.join("firefox-agent-bridge-host"), "host").expect("write fake host");
-    std::fs::write(browser_dir.join(".setup-complete"), "complete").expect("write setup marker");
+        let browser_dir = temp.path().join("browser");
+        std::fs::create_dir_all(&browser_dir).expect("create browser dir");
+        let browser = browser_dir.join("browser");
+        std::fs::write(&browser, "#!/bin/sh\nexit 1\n").expect("write fake browser");
+        let mut perms = std::fs::metadata(&browser)
+            .expect("stat fake browser")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&browser, perms).expect("chmod fake browser");
+        std::fs::write(browser_dir.join("firefox-agent-bridge-host"), "host")
+            .expect("write fake host");
+        std::fs::write(browser_dir.join(".setup-complete"), "complete")
+            .expect("write setup marker");
 
-    // Pin the target so the test does not depend on this machine's browsers.
-    let target = jcode_base::browser::resolve_target_browser(Some("firefox")).expect("firefox");
-    let error = ensure_firefox_ready(&target, false)
-        .await
-        .expect_err("stale setup marker must not bypass live readiness");
-    let message = error.to_string();
-    assert!(message.contains("not responding"), "{message}");
-    assert!(
-        message.contains("Do not retry browser actions"),
-        "{message}"
-    );
-    assert!(message.contains("capability discovery"), "{message}");
+        // Pin the target so the test does not depend on this machine's browsers.
+        let target = jcode_base::browser::resolve_target_browser(Some("firefox")).expect("firefox");
+        let error = ensure_firefox_ready(&target, false)
+            .await
+            .expect_err("stale setup marker must not bypass live readiness");
+        let message = error.to_string();
+        assert!(message.contains("not responding"), "{message}");
+        assert!(
+            message.contains("Do not retry browser actions"),
+            "{message}"
+        );
+        assert!(message.contains("capability discovery"), "{message}");
 
-    if let Some(prev_home) = prev_home {
-        jcode_base::env::set_var("JCODE_HOME", prev_home);
-    } else {
-        jcode_base::env::remove_var("JCODE_HOME");
-    }
-    if let Some(prev_autolaunch) = prev_autolaunch {
-        jcode_base::env::set_var("JCODE_BROWSER_AUTOLAUNCH", prev_autolaunch);
-    } else {
-        jcode_base::env::remove_var("JCODE_BROWSER_AUTOLAUNCH");
-    }
-    match prev_auto_update {
-        Some(v) => jcode_base::env::set_var("JCODE_BROWSER_AUTO_UPDATE", v),
-        None => jcode_base::env::remove_var("JCODE_BROWSER_AUTO_UPDATE"),
-    }
+        if let Some(prev_home) = prev_home {
+            jcode_base::env::set_var("JCODE_HOME", prev_home);
+        } else {
+            jcode_base::env::remove_var("JCODE_HOME");
+        }
+        if let Some(prev_autolaunch) = prev_autolaunch {
+            jcode_base::env::set_var("JCODE_BROWSER_AUTOLAUNCH", prev_autolaunch);
+        } else {
+            jcode_base::env::remove_var("JCODE_BROWSER_AUTOLAUNCH");
+        }
+        match prev_auto_update {
+            Some(v) => jcode_base::env::set_var("JCODE_BROWSER_AUTO_UPDATE", v),
+            None => jcode_base::env::remove_var("JCODE_BROWSER_AUTO_UPDATE"),
+        }
+    });
 }
 
 #[test]
@@ -559,7 +564,7 @@ pub(super) struct HandoffEnvGuard(&'static str, Option<std::ffi::OsString>);
 
 impl HandoffEnvGuard {
     pub(super) fn set(key: &'static str, value: &str) -> Self {
-        let previous = std::env::var_os(key);
+        let previous = jcode_env::var_os(key);
         jcode_base::env::set_var(key, value);
         Self(key, previous)
     }
@@ -608,7 +613,7 @@ async fn handoff_disabled_switch_removes_schema_and_rejects_execution_before_pro
     }
 
     let _guard = jcode_base::storage::lock_test_env();
-    let _restore = RestoreEnv(std::env::var_os(KEY));
+    let _restore = RestoreEnv(jcode_env::var_os(KEY));
     let _enabled = HandoffEnvGuard::set("JCODE_BROWSER_HANDOFF", "1");
     let tool = BrowserTool::new();
     for (enabled, value) in [
