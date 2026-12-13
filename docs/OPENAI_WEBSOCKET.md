@@ -46,6 +46,18 @@ work. A warmup miss is not treated as a failure. There is no guaranteed speedup
 from the version header alone, and sending fewer bytes does not make earlier
 context free of token charges.
 
+## Opaque request rejection recovery
+
+When a WebSocket rejects a request with the bare `invalid_request_error: Invalid request`
+before response activity, Jcode discards the socket and retries once over HTTPS with
+full input and no `previous_response_id`. Specific errors and errors after response
+activity do not take this recovery path. The loopback tests cover fresh and reused
+connections, bounded retry, and rejection after response activity:
+
+```bash
+cargo test -p jcode-provider-openai-runtime opaque_recovery -- --test-threads=1
+```
+
 ## Controls and diagnostics
 
 ```toml
