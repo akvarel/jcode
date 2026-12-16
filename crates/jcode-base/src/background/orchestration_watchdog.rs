@@ -221,7 +221,7 @@ impl BackgroundTaskManager {
             &mut status,
             terminal_event_record(final_status.clone(), exit_code, error.as_deref()),
         );
-        self.write_status_file(status_path, &status).await;
+        Self::write_status_file(status_path, &status).await;
 
         let output_path = self.output_path_for(&status.task_id);
         let output = read_watch_output(&output_path).await;
@@ -360,7 +360,7 @@ impl BackgroundTaskManager {
                 &mut status,
                 terminal_event_record(background_status.clone(), exit_code, error.as_deref()),
             );
-            self.write_status_file(&status_path, &status).await;
+            Self::write_status_file(&status_path, &status).await;
 
             let output_path = self.output_path_for(&status.task_id);
             let mut output_preview = read_watch_output(&output_path).await;

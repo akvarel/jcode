@@ -13,6 +13,7 @@ pub mod models;
 pub mod openai_schema;
 pub mod pricing;
 pub mod reasoning;
+pub mod recovery;
 pub mod request_compression;
 pub mod retry_after;
 pub mod selection;
@@ -22,7 +23,7 @@ pub mod ws_deflate;
 
 pub use account_routing::{
     VAULT_ROUTING_MANIFEST_VERSION, VaultAccountRoute, VaultRoutingManifest, account_routing_rank,
-    order_account_candidates, rotate_account_candidates,
+    oauth_account_label, order_account_candidates, rotate_account_candidates,
 };
 
 pub use jcode_usage_types::{ModelUsage, compare_model_usage};
@@ -46,7 +47,7 @@ pub use failover::{
 pub use fallback_pick::{
     FallbackPickOptions, error_looks_like_credential_failure, model_generation_rank,
     pick_next_fallback_route, pick_next_fallback_route_with_options, rank_fallback_routes,
-    route_pool_key,
+    route_pool_key, route_pool_key_for_provider,
 };
 pub use fingerprint::{log_provider_canonical_input, stable_hash_json, stable_hash_str};
 pub use models::{
@@ -109,6 +110,11 @@ pub trait Provider: Send + Sync {
     fn relays_remote_agent_activity(&self) -> bool {
         false
     }
+
+    /// Hand the agent's soft interrupt queue to a provider that owns the
+    /// agent loop, so messages the user sends mid-turn can be forwarded into
+    /// the remote loop instead of waiting for the whole turn to finish.
+    fn set_soft_interrupt_queue(&self, _queue: jcode_agent_runtime::SoftInterruptQueue) {}
 
     /// Prepare provider-specific request state before the foreground completion.
     ///
@@ -262,6 +268,11 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// Whether this specific model and transport understand native video input.
+    fn supports_video_input(&self) -> bool {
+        false
+    }
+
     /// Whether this provider path natively supports deferred tool definitions
     /// (`ToolDefinition::defer_loading`) loaded by `ContentBlock::ToolReference`
     /// without invalidating the prompt cache. Providers that return false must
@@ -286,8 +297,17 @@ pub trait Provider: Send + Sync {
         self.set_model(&selection.routed_model_spec())
     }
 
-    /// Allow consented account rotation for an automatically selected source route.
+    /// Tenant policies are independent. Retrying on the same account is not consent to rotate.
     fn set_automatic_account_failover(&self, _enabled: bool) {}
+    /// Selection intent, independent of the account's current availability.
+    fn automatic_account_failover(&self) -> bool {
+        false
+    }
+    /// Change relay policy only if this model and credential are still active.
+    fn set_account_failover_for(&self, _model: &str, _method: &str, _enabled: bool) -> bool {
+        false
+    }
+    fn set_retry_recoverable_rate_limits(&self, _enabled: bool) {}
 
     /// List available models for this provider.
     fn available_models(&self) -> Vec<&'static str> {
@@ -957,19 +977,18 @@ impl RuntimeKey {
             ModelRouteApiMethod::Cursor => Self::Cursor,
             ModelRouteApiMethod::Bedrock => Self::Bedrock,
             ModelRouteApiMethod::CodeAssistOAuth => Self::CodeAssistOAuth,
-            ModelRouteApiMethod::AntigravityHttps => Self::Antigravity,
+            ModelRouteApiMethod::Antigravity => Self::Antigravity,
             ModelRouteApiMethod::RemoteCatalog => Self::RemoteCatalog,
             ModelRouteApiMethod::Current => Self::Current,
             ModelRouteApiMethod::GrokBuild => Self::GrokBuild,
-            ModelRouteApiMethod::Other(method)
-                if matches!(method.as_str(), "acp" | "cli")
-                    && provider_label.eq_ignore_ascii_case("Antigravity") =>
-            {
-                Self::Antigravity
+            ModelRouteApiMethod::Other(method) => {
+                match ModelRouteApiMethod::parse_for_provider(method, provider_label) {
+                    ModelRouteApiMethod::Antigravity => Self::Antigravity,
+                    _ => Self::Other {
+                        method: method.clone(),
+                    },
+                }
             }
-            ModelRouteApiMethod::Other(method) => Self::Other {
-                method: method.clone(),
-            },
         }
     }
 
@@ -1122,29 +1141,22 @@ pub enum ModelRouteApiMethod {
     OpenAIOAuth,
     OpenAIApiKey,
     OpenRouter,
-    OpenAiCompatible { profile_id: Option<String> },
+    OpenAiCompatible {
+        profile_id: Option<String>,
+    },
     Copilot,
     Cursor,
     Bedrock,
     CodeAssistOAuth,
-    AntigravityHttps,
+    /// Antigravity's own transport. Legacy catalogs spell it `https`; the
+    /// official agy runtime reports `acp` (and older builds `cli`). The latter
+    /// two are generic words, so they only resolve here through
+    /// [`ModelRouteApiMethod::parse_for_provider`] with an Antigravity label.
+    Antigravity,
     RemoteCatalog,
     Current,
     GrokBuild,
     Other(String),
-}
-
-/// Account-qualified OAuth method, preserving the case-sensitive saved label.
-pub fn oauth_account_label(method: &str) -> Option<&str> {
-    let (base, label) = method.trim().split_once('@')?;
-    if !matches!(base, "claude-oauth" | "openai-oauth")
-        || label.is_empty()
-        || label.contains([':', '@'])
-        || label.chars().any(char::is_control)
-    {
-        return None;
-    }
-    Some(label)
 }
 
 impl ModelRouteApiMethod {
@@ -1181,7 +1193,7 @@ impl ModelRouteApiMethod {
             "cursor" => Self::Cursor,
             "bedrock" => Self::Bedrock,
             "code-assist-oauth" => Self::CodeAssistOAuth,
-            "https" => Self::AntigravityHttps,
+            "https" => Self::Antigravity,
             "remote-catalog" => Self::RemoteCatalog,
             "current" => Self::Current,
             _ => {
@@ -1194,6 +1206,24 @@ impl ModelRouteApiMethod {
                     Self::Other(trimmed.to_string())
                 }
             }
+        }
+    }
+
+    /// Parse a route's api_method in the context of the provider that emitted
+    /// it. Antigravity's official ACP transport reports the generic `acp`
+    /// (older agy builds: `cli`), which must keep Antigravity's runtime, pool
+    /// and catalog identity instead of degrading to [`Self::Other`]. Without
+    /// the provider label those words stay generic so another ACP agent is
+    /// never mistaken for Antigravity.
+    pub fn parse_for_provider(value: &str, provider_label: &str) -> Self {
+        match Self::parse(value) {
+            Self::Other(method)
+                if matches!(method.to_ascii_lowercase().as_str(), "acp" | "cli")
+                    && parse_provider_hint(provider_label) == Some(ActiveProvider::Antigravity) =>
+            {
+                Self::Antigravity
+            }
+            parsed => parsed,
         }
     }
 
@@ -1250,7 +1280,7 @@ impl ModelRouteApiMethod {
             Self::Copilot => "copilot".to_string(),
             Self::Cursor => "cursor".to_string(),
             Self::Bedrock => "bedrock".to_string(),
-            Self::AntigravityHttps => "https".to_string(),
+            Self::Antigravity => "https".to_string(),
             Self::RemoteCatalog => "remote-catalog".to_string(),
             Self::Current => "current".to_string(),
             Self::GrokBuild => "grok-build-acp".to_string(),
@@ -1382,7 +1412,7 @@ pub fn model_route_metadata_is_recommended(
 
 impl ModelRoute {
     pub fn api_method_kind(&self) -> ModelRouteApiMethod {
-        ModelRouteApiMethod::parse(&self.api_method)
+        ModelRouteApiMethod::parse_for_provider(&self.api_method, &self.provider)
     }
 
     pub fn estimated_reference_cost_micros(&self) -> Option<u64> {
@@ -1467,14 +1497,12 @@ impl ResolvedCredential {
     }
 }
 
-#[path = "route_pricing.rs"]
 mod route_pricing;
 pub use route_pricing::{
     RouteBillingKind, RouteCheapnessEstimate, RouteCostConfidence, RouteCostSource,
 };
 
 #[cfg(test)]
-#[path = "saved_account_route_tests.rs"]
 mod saved_account_route_tests;
 
 #[cfg(test)]

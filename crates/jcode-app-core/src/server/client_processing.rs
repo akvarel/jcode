@@ -1,5 +1,14 @@
 use super::*;
 
+// A client request ID is not a turn identity: clients can reuse it after cancel.
+pub(super) type ProcessingCompletion = (
+    u64,
+    Result<()>,
+    Option<String>,
+    tokio::task::Id,
+    Option<crate::agent::TurnPublicationPin>,
+);
+
 /// Retire finished turns before interpreting a request against client-local state.
 /// The task publishes completion before its terminal event, and never waits on
 /// this actor. Joining it also closes the cross-thread gap between those sends:
@@ -195,6 +204,7 @@ pub(super) async fn start_processing_message(
     swarm: &SwarmStatusRefs<'_>,
 ) {
     let ProcessingMessage {
+        inline_html,
         jarvis_voice,
         id,
         content,
@@ -357,15 +367,18 @@ pub(super) async fn start_processing_message(
         let mut stop_reason = crate::protocol::TurnStopReason::Failure;
         let result = match std::panic::AssertUnwindSafe(crate::hooks::with_client_terminal_env(
             client_terminal_env,
-            super::super::turn_failover::process_reserved_message_with_server_failover(
-                agent,
-                &turn_lease,
-                &content,
-                images,
-                system_reminder,
-                event_tx,
-                server_failover,
-                jarvis_voice.then_some(crate::session::StoredDisplayRole::JarvisUser),
+            crate::tool::inline_html::ISSUER.scope(
+                inline_html.then(|| push_session_id.clone()),
+                super::super::turn_failover::process_reserved_message_with_server_failover(
+                    agent,
+                    &turn_lease,
+                    &content,
+                    images,
+                    system_reminder,
+                    event_tx,
+                    server_failover,
+                    jarvis_voice.then_some(crate::session::StoredDisplayRole::JarvisUser),
+                ),
             ),
         ))
         .catch_unwind()

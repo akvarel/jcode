@@ -191,12 +191,38 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             let provider_profile = args.provider_profile.clone();
             let startup = async move {
                 let started = std::time::Instant::now();
-                crate::serverless_client::bootstrap_serverless_tui_env(
-                    &gateway_url,
-                    provider.as_arg_value(),
+                let exchange = tokio::time::timeout(
+                    SERVERLESS_EXCHANGE_TIMEOUT,
+                    crate::serverless_client::bootstrap_serverless_tui_env(
+                        &gateway_url,
+                        provider.as_arg_value(),
+                    ),
                 )
                 .await
-                .context("serverless grant exchange failed")?;
+                .map_err(|_| anyhow::anyhow!("timed out reaching {gateway_url}"))
+                .and_then(|result| result)
+                .context("serverless grant exchange failed");
+                if let Err(error) = exchange {
+                    if !interactive_background_boot {
+                        return Err(error);
+                    }
+                    // Offline or gateway unreachable: keep the session usable
+                    // by falling back to a plain local runtime on the same
+                    // per-run socket instead of leaving the TUI with no server.
+                    crate::logging::warn(&format!(
+                        "serverless unavailable, falling back to local runtime: {error:#}"
+                    ));
+                    crate::serverless_client::clear_serverless_env();
+                    spawn_owned_server_with_announce(
+                        &provider,
+                        model.as_deref(),
+                        provider_profile.as_deref(),
+                        false,
+                    )
+                    .await
+                    .context("local fallback server failed to start")?;
+                    return Ok(());
+                }
                 crate::logging::info(&format!(
                     "[TIMING] serverless grant ready: {}ms",
                     started.elapsed().as_millis()
@@ -522,6 +548,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         Some(Command::Run {
             ref effort,
             ref message,
+            ref video,
             json,
             ndjson,
             ref plan_ref,
@@ -529,6 +556,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             server_lifecycle::run_headless_command(
                 &args,
                 message,
+                video,
                 plan_ref.as_deref(),
                 effort.as_deref(),
                 json,
@@ -1261,12 +1289,12 @@ use server_lifecycle::{
     ServerLifetime, serve_subcommand_args, server_is_running_at,
     should_detect_cli_bootstrap_credentials, wait_for_reloading_server,
 };
+use server_lifecycle::{
+    await_serverless_startup, run_server_keepalive, spawn_owned_server_with_announce,
+    spawn_server_with_executable, wait_for_existing_reload_server,
+};
 pub(crate) use server_lifecycle::{
     maybe_prompt_server_bootstrap_login, server_is_running, spawn_server, wait_for_resuming_server,
-};
-use server_lifecycle::{
-    run_server_keepalive, spawn_owned_server_with_announce, spawn_server_with_executable,
-    wait_for_existing_reload_server,
 };
 #[cfg(all(test, unix))]
 use server_lifecycle::{spawn_lock_path, try_acquire_spawn_lock};
@@ -1293,6 +1321,10 @@ pub(crate) fn should_default_to_serverless(
         default_enabled,
     )
 }
+
+/// How long an interactive launch waits on the gateway before falling back to
+/// a local runtime. Kept well under the overall startup timeout.
+const SERVERLESS_EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Set when a `--serverless` launch is starting its owned server in the
 /// background, so client startup neither waits for nor spawns a daemon.
@@ -1330,12 +1362,4 @@ async fn prepare_api_daemon(
     tokio::time::timeout(std::time::Duration::from_secs(30), spawn_local)
         .await
         .context("api --stdio: timed out starting the jcode server")?
-}
-
-async fn await_serverless_startup(
-    startup: impl std::future::Future<Output = Result<()>>,
-) -> Result<()> {
-    tokio::time::timeout(std::time::Duration::from_secs(30), startup)
-        .await
-        .context("serverless: timed out preparing the gateway runtime")?
 }

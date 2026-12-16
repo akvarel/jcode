@@ -71,8 +71,32 @@ pub struct TurnCheckpoint {
     pub session_id: String,
     pub prompt: String,
     pub provider: String,
+    // Old gateways treated every in_flight=true as permission to execute.
+    // Read that format, but never write records they could replay on downgrade.
+    #[serde(rename = "unfinished", alias = "in_flight")]
     pub in_flight: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_turn_id: Option<String>,
+    /// A random queue identity, cleared durably before handing control to an
+    /// executor. Legacy in-flight records cannot prove tools haven't run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_dispatch: Option<String>,
     pub updated_at_unix_s: u64,
+}
+
+impl TurnCheckpoint {
+    pub(super) fn can_dispatch(&self) -> bool {
+        self.in_flight
+            && self.provider != "worker"
+            && self.context.as_ref().is_none_or(|c| {
+                c.inference_binding.is_none() && !c.worker_owns_loop && !c.worker_handles_tools
+            })
+            && self.pending_turn_id.as_deref().is_none_or(valid_session_id)
+            && self
+                .pending_dispatch
+                .as_deref()
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -111,6 +135,8 @@ pub struct GatewayStatusSnapshot {
     pub uptime_secs: u64,
     pub proxy_endpoint: String,
     pub storage_root: String,
+    #[serde(default)]
+    pub draining: bool,
     pub active_turns: usize,
     pub total_turns: u64,
     pub failed_turns: u64,
@@ -307,6 +333,7 @@ pub(super) struct GatewayMetrics {
     pub(super) started_at: Instant,
     pub(super) proxy_endpoint: String,
     pub(super) storage_root: String,
+    pub(super) draining: Arc<std::sync::atomic::AtomicBool>,
     pub(super) active_turns: usize,
     pub(super) total_turns: u64,
     pub(super) failed_turns: u64,
@@ -337,6 +364,7 @@ impl GatewayMetrics {
             started_at: Instant::now(),
             proxy_endpoint,
             storage_root: storage_root.display().to_string(),
+            draining: Default::default(),
             active_turns: 0,
             total_turns: 0,
             failed_turns: 0,
@@ -516,6 +544,7 @@ impl GatewayMetrics {
             uptime_secs: self.started_at.elapsed().as_secs(),
             proxy_endpoint: self.proxy_endpoint.clone(),
             storage_root: self.storage_root.clone(),
+            draining: self.draining.load(std::sync::atomic::Ordering::Acquire),
             active_turns: self.active_turns,
             total_turns: self.total_turns,
             failed_turns: self.failed_turns,

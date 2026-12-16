@@ -23,7 +23,7 @@ pub struct ToolCall {
 mod tool_prompt_size;
 
 /// Tool definition advertised to model providers.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolDefinition {
     pub name: String,
     /// Prompt-visible text sent to the model by provider adapters.
@@ -196,6 +196,12 @@ pub enum ContentBlock {
         media_type: String,
         data: String,
     },
+    /// An original video, not an image or a path on the submitting machine.
+    /// The data is standard base64, without a data URL prefix.
+    Video {
+        media_type: String,
+        data: String,
+    },
     /// Hidden OpenAI Responses compaction item used to preserve native
     /// compaction state across turns/saves when jcode explicitly triggers it.
     OpenAICompaction {
@@ -225,6 +231,18 @@ pub enum ContentBlock {
     },
 }
 
+impl ContentBlock {
+    /// The legacy `images` field on the wire carries MIME-tagged attachments.
+    /// Split them here, before any thumbnailing or image normalization.
+    pub fn attachment(media_type: String, data: String) -> Self {
+        if media_type.starts_with("video/") {
+            Self::Video { media_type, data }
+        } else {
+            Self::Image { media_type, data }
+        }
+    }
+}
+
 impl Message {
     pub fn user(text: &str) -> Self {
         Self {
@@ -242,7 +260,7 @@ impl Message {
     pub fn user_with_images(text: &str, images: Vec<(String, String)>) -> Self {
         let mut content: Vec<ContentBlock> = images
             .into_iter()
-            .map(|(media_type, data)| ContentBlock::Image { media_type, data })
+            .map(|(media_type, data)| ContentBlock::attachment(media_type, data))
             .collect();
         content.push(ContentBlock::Text {
             text: text.to_string(),
@@ -598,7 +616,7 @@ fn is_fresh_user_text_message(message: &Message) -> bool {
                     saw_user_text = true;
                 }
             }
-            ContentBlock::Image { .. } => {}
+            ContentBlock::Image { .. } | ContentBlock::Video { .. } => {}
             _ => return false,
         }
     }
@@ -773,7 +791,7 @@ pub struct InputShellResult {
 }
 
 /// Connection phase for status bar transparency.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ConnectionPhase {
     /// Refreshing OAuth token
     Authenticating,
@@ -805,10 +823,15 @@ impl std::fmt::Display for ConnectionPhase {
 }
 
 /// Streaming event from provider.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum StreamEvent {
     /// Text content delta
     TextDelta(String),
+    /// A queued user message was injected into a remote agent loop mid-turn.
+    SoftInterruptRelayed {
+        content: String,
+        client_ids: Vec<String>,
+    },
     /// Correct a completed message using late provider metadata. Only replace
     /// an exact trailing match, preserving earlier messages in the response.
     TextSuffixReplace { old_text: String, new_text: String },
@@ -867,8 +890,8 @@ pub enum StreamEvent {
     /// about to retry the same request from the top. Consumers must discard
     /// any partial output accumulated for the current attempt (text, tool
     /// calls, reasoning) so the replayed stream renders cleanly instead of
-    /// duplicating. Safe for jcode HTTP providers because tools only execute
-    /// after the stream completes, so a partial attempt has no side effects.
+    /// duplicating. Only uncommitted drafts may roll back. Generated files,
+    /// native actions and tool receipts cannot be discarded or replayed.
     RetryRollback { attempt: u32, max: u32 },
     /// Token usage update
     TokenUsage {

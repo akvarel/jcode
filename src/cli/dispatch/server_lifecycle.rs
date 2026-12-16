@@ -1,5 +1,13 @@
 use super::*;
 
+pub(super) async fn await_serverless_startup(
+    startup: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), startup)
+        .await
+        .context("serverless: timed out preparing the gateway runtime")?
+}
+
 pub(crate) async fn server_is_running() -> bool {
     server_is_running_at(&server::socket_path()).await
 }
@@ -623,6 +631,7 @@ pub(super) async fn run_server_keepalive(
 pub(super) async fn run_headless_command(
     args: &Args,
     message: &str,
+    video: &[std::path::PathBuf],
     plan_ref: Option<&str>,
     effort: Option<&str>,
     json: bool,
@@ -645,7 +654,7 @@ pub(super) async fn run_headless_command(
         args.model.as_deref(),
         args.resume.as_deref(),
         effort,
-        &message,
+        commands::RunPrompt::load(message.into_owned(), video)?,
         json,
         ndjson,
     )

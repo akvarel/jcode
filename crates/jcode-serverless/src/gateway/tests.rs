@@ -141,6 +141,18 @@ async fn gateway_isolates_tenant_sessions_and_rejects_unauthenticated() {
     let grant_a = signer.issue(&TenantId::remote("tenant-a").unwrap(), "gateway", 60);
     let grant_b = signer.issue(&TenantId::remote("tenant-b").unwrap(), "gateway", 60);
 
+    let invite = "/v1/feedback/invite/s1";
+    assert!(
+        http_call(gw.addr(), "POST", invite, None, "")
+            .await
+            .contains("401 Unauthorized")
+    );
+    assert!(
+        http_call(gw.addr(), "POST", invite, Some(grant_a.expose()), "")
+            .await
+            .ends_with("false")
+    );
+
     // A transcript upload must not be able to forge a gateway checkpoint.
     for id in ["s1.checkpoint", "s1%2echeckpoint"] {
         let forged = http_call(
@@ -370,6 +382,7 @@ async fn gateway_enforces_admin_token_body_limit_and_rate_limit() {
         "http://127.0.0.1:8787".to_string(),
         signer.clone(),
         GatewayHandlers {
+            turn_admission: None,
             turn_executor: Some(exec),
             worker_attach: None,
             account_verifier: None,
@@ -550,6 +563,8 @@ async fn jcode_account_exchange_imports_byok_credentials_into_auth_proxy_and_run
         Box::pin(async move {
             if tok == "jcode-acct-alice" {
                 TenantId::remote("user-alice")
+            } else if tok == "local-fixture" {
+                Ok(TenantId::Local)
             } else {
                 anyhow::bail!("unknown account token")
             }
@@ -580,6 +595,12 @@ async fn jcode_account_exchange_imports_byok_credentials_into_auth_proxy_and_run
     )
     .await;
     assert!(bad.contains("401 Unauthorized"), "{bad}");
+
+    let local = http_call(gw.addr(), "POST", "/v1/auth/exchange", None,
+        r#"{"account_token":"local-fixture","provider":"anthropic","account_email":"test@example.org"}"#).await;
+    assert!(local.starts_with("HTTP/1.1 401"));
+    assert!(!dir.path().join("account.json").exists());
+    assert!(!dir.path().join("tenants/local").exists());
 
     // Valid Jcode account token exchanges for a grant AND imports Alice's BYOK key into AuthProxy.
     let exch = http_call(
@@ -627,6 +648,41 @@ async fn jcode_account_exchange_imports_byok_credentials_into_auth_proxy_and_run
     assert_eq!(policy["routing"]["routes"][0]["auto_switch"], false);
     assert_eq!(policy["routing"]["failover_enabled"], false);
 
+    let empty = http_call(
+        gw.addr(), "POST", "/v1/auth/exchange", None,
+        r#"{"account_token":"jcode-acct-alice","provider":"anthropic","credentials":{},"routing":{"version":1,"failover_enabled":true,"routes":[]}}"#,
+    ).await;
+    assert!(empty.starts_with("HTTP/1.1 400 Bad Request"));
+    let renewal = http_call(
+        gw.addr(),
+        "POST",
+        "/v1/auth/exchange",
+        None,
+        r#"{"account_token":"jcode-acct-alice","provider":"anthropic","credentials":{}}"#,
+    )
+    .await;
+    assert!(renewal.starts_with("HTTP/1.1 200 OK"));
+    let unchanged = http_call(proxy.addr(), "GET", "/v1/vault/routing", Some(grant), "").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(unchanged.split_once("\r\n\r\n").unwrap().1)
+            .unwrap(),
+        policy
+    );
+
+    // Legacy clients defaulted to Anthropic even with only Gemini slots.
+    // Reject during bootstrap without replacing Alice's working vault.
+    let unsupported = http_call(
+        gw.addr(),
+        "POST",
+        "/v1/auth/exchange",
+        None,
+        r#"{"account_token":"jcode-acct-alice","provider":"anthropic","credentials":{"gemini":"secret-a","gemini#2":"secret-b"}}"#,
+    )
+    .await;
+    assert!(unsupported.contains("400 Bad Request"), "{unsupported}");
+    assert!(unsupported.contains("--no-serverless"));
+    assert!(!unsupported.contains("secret-"));
+
     // Alice immediately executes a turn using her imported BYOK credential!
     let turn = http_call(
         gw.addr(),
@@ -664,9 +720,11 @@ async fn gateway_recovers_inflight_checkpoints_on_boot_and_handles_event_driven_
         prompt: "finish refactor".to_string(),
         provider: "anthropic".to_string(),
         in_flight: true,
+        pending_turn_id: Some("original-turn".into()),
+        pending_dispatch: Some(uuid::Uuid::new_v4().to_string()),
         updated_at_unix_s: now_unix_s(),
     };
-    ctx.store
+    ctx.store()
         .write_scoped(
             "sessions/s-interrupted.checkpoint.json",
             &serde_json::to_vec(&cp).unwrap(),
@@ -709,7 +767,7 @@ async fn gateway_recovers_inflight_checkpoints_on_boot_and_handles_event_driven_
 
     // Wait briefly for the background boot-resume task to finish.
     for _ in 0..40 {
-        if let Ok(raw) = ctx.store.read_scoped("sessions/s-interrupted.json")
+        if let Ok(raw) = ctx.store().read_scoped("sessions/s-interrupted.json")
             && String::from_utf8_lossy(&raw).contains("resumed:s-interrupted:finish refactor")
         {
             break;
@@ -717,7 +775,7 @@ async fn gateway_recovers_inflight_checkpoints_on_boot_and_handles_event_driven_
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     let saved = String::from_utf8(
-        ctx.store
+        ctx.store()
             .read_scoped("sessions/s-interrupted.json")
             .unwrap(),
     )
@@ -729,7 +787,7 @@ async fn gateway_recovers_inflight_checkpoints_on_boot_and_handles_event_driven_
 
     // Checkpoint should now be cleared (in_flight == false).
     let cleared: TurnCheckpoint = serde_json::from_slice(
-        &ctx.store
+        &ctx.store()
             .read_scoped("sessions/s-interrupted.checkpoint.json")
             .unwrap(),
     )
@@ -812,4 +870,28 @@ async fn admin_logs_require_token_and_return_recent_lines() {
         "{resp}"
     );
     assert!(!resp.contains("sk-secret"));
+}
+
+#[test]
+fn admin_transcript_view_falls_back_to_in_flight_checkpoint() {
+    let cp = br#"{"tenant_id":"t","session_id":"s","prompt":"hello","provider":"p","in_flight":true,"updated_at_unix_s":1}"#;
+    let body = super::admin_transcript_view(None, Some(cp.to_vec()), Some(Default::default()))
+        .expect("view");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["relay_history"][0]["content"][0]["text"], "hello");
+    assert!(v["live_progress"].is_object());
+    assert_eq!(v["turn_started_at"], 1);
+    let abandoned = super::admin_transcript_view(None, Some(cp.to_vec()), None).unwrap();
+    let abandoned: serde_json::Value = serde_json::from_slice(&abandoned).unwrap();
+    assert_eq!(
+        abandoned.get("live_progress"),
+        Some(&serde_json::Value::Null)
+    );
+    assert!(super::admin_transcript_view(None, None, None).is_none());
+    let saved = br#"{"turns":[]}"#.to_vec();
+    let done = br#"{"tenant_id":"t","session_id":"s","prompt":"x","provider":"p","in_flight":false,"updated_at_unix_s":1}"#;
+    assert_eq!(
+        super::admin_transcript_view(Some(saved.clone()), Some(done.to_vec()), None),
+        Some(saved)
+    );
 }

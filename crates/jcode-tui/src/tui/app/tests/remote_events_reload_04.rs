@@ -1,5 +1,7 @@
 #[path = "remote_events_reload_04/debug_frames.rs"]
 mod debug_frames;
+#[path = "remote_events_reload_04/guardrail_reroute.rs"]
+mod guardrail_reroute;
 
 fn test_pending_remote_message(
     content: &str,
@@ -124,8 +126,15 @@ fn test_remote_error_with_retryable_pending_schedules_retry() {
 #[test]
 fn hosted_turn_uncertainty_does_not_replay_pending_input() {
     for message in [
+        "hosted turn outcome unknown: could not verify original turn result: error sending request for url (https://example.org/sessions/private-id/turns/123/result): client",
+        "hosted turn outcome unknown: turn stream interrupted: https://example.org/sessions/private-id",
+        "hosted turn outcome unknown: turn stream ended without a result",
+        "hosted turn outcome unknown: turn stream interrupted: tool outcome unknown: SDK callback timed out",
+        "tool outcome unknown: SDK callback timed out after 120s. HTTP 429",
         "hosted turn outcome unknown: lost submission response",
         "turn failed (409 Conflict): session already has an active turn",
+        "turn failed (409 Conflict): session already owned or unavailable",
+        "turn failed (409 Conflict): invalid or unavailable handoff",
     ] {
         let mut app = create_test_app();
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -133,20 +142,164 @@ fn hosted_turn_uncertainty_does_not_replay_pending_input() {
         let mut remote = crate::tui::backend::RemoteConnection::dummy();
         app.rate_limit_pending_message =
             Some(test_pending_remote_message("original", true, true, 0));
+        let before = app.display_messages().len();
         app.handle_server_event(
             crate::protocol::ServerEvent::Error {
                 id: 11,
                 message: message.to_string(),
+                retry_after_secs: Some(5),
+            },
+            &mut remote,
+        );
+        assert!(app.rate_limit_pending_message.is_none());
+        assert!(app.rate_limit_reset.is_none());
+        assert!(app.pending_fallback_offer.is_none());
+        let messages = app.display_messages();
+        let notices = &messages[before..];
+        if message.contains("private-id") || message.ends_with("without a result") {
+            assert_eq!(notices.len(), 1);
+            let text = &notices[0].content;
+            assert!(text.contains("Could not confirm"));
+            assert!(text.contains("did not resend"));
+            assert!(!text.contains("https://") && !text.contains("private-id"));
+        } else {
+            assert!(notices.iter().any(|m| m.content.contains(message)));
+        }
+        assert!(
+            app.display_messages()
+                .iter()
+                .any(|m| m.content.contains("Check the session"))
+        );
+    }
+}
+
+#[test]
+fn hosted_terminal_failure_is_not_a_whole_turn_retry_or_poke_off() {
+    for marker in [
+        crate::network_retry::HOSTED_NO_REPLAY,
+        crate::network_retry::HOSTED_RETRIES_EXHAUSTED,
+    ] {
+        let mut app = create_test_app();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let mut remote = crate::tui::backend::RemoteConnection::dummy();
+        app.auto_poke_incomplete_todos = true;
+        app.auto_poke_default_on = true;
+        app.rate_limit_pending_message =
+            Some(test_pending_remote_message("original", false, true, 0));
+        app.handle_server_event(crate::protocol::ServerEvent::Error {
+            id: 11,
+            message: format!("turn failed (429 Too Many Requests): turn execution or persistence failed: {marker} connection reset"),
+            retry_after_secs: Some(1),
+        }, &mut remote);
+        assert!(app.auto_poke_default_on && app.auto_poke_incomplete_todos);
+        assert!(app.rate_limit_pending_message.is_none());
+        assert!(app.rate_limit_reset.is_none());
+        assert!(app.pending_fallback_offer.is_none());
+        assert_eq!(app.input, "original");
+    }
+}
+
+#[test]
+fn committed_inference_cannot_start_payload_context_or_account_recovery() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    for reason in [
+        "413 Payload Too Large",
+        "context_length_exceeded: prompt is too long",
+        "429 Too Many Requests",
+    ] {
+        let mut app = create_test_app();
+        let error = format!("{}: {reason}", crate::network_retry::INFERENCE_NO_REPLAY);
+        assert!(!is_request_payload_too_large_error(&error));
+        assert!(!is_context_limit_error(&error));
+        assert!(!app.offer_fallback_after_error(&error));
+        app.last_submitted_input = Some("original".into());
+        app.queued_messages.push("user follow-up".into());
+        app.handle_turn_error(error);
+        assert_eq!(app.input, "original");
+        assert_eq!(app.queued_messages, ["user follow-up"]);
+        assert!(app.pending_provider_failover.is_none());
+        assert!(app.pending_fallback_offer.is_none());
+        assert!(app.rate_limit_reset.is_none());
+    }
+}
+
+#[test]
+fn hosted_stop_and_failed_vault_repair_restore_input_without_replay() {
+    for message in [
+        "turn failed (502 Bad Gateway): turn execution or persistence failed: hosted inference retries exhausted: connection reset by peer",
+        "turn failed (409 Conflict): turn execution or persistence failed: turn explicitly cancelled",
+        "The selected account is missing from the cloud vault. Check /login.",
+        "No AI provider account is signed in on this machine.",
+    ] {
+        let mut app = create_test_app();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let mut remote = crate::tui::backend::RemoteConnection::dummy();
+        app.rate_limit_pending_message =
+            Some(test_pending_remote_message("original", false, true, 0));
+        app.handle_server_event(
+            crate::protocol::ServerEvent::Error {
+                id: 11,
+                message: message.into(),
+                retry_after_secs: None,
+            },
+            &mut remote,
+        );
+        assert_eq!(app.input, "original");
+        assert!(app.rate_limit_pending_message.is_none());
+        assert!(app.rate_limit_reset.is_none());
+        assert!(app.pending_fallback_offer.is_none());
+    }
+}
+
+#[test]
+fn hosted_route_rejection_explains_receipt_and_never_replays_the_same_route() {
+    for (status, detail, hint) in [
+        (
+            "409 Conflict",
+            "selected serverless account is cooling down",
+            "temporarily unavailable",
+        ),
+        (
+            "429 Too Many Requests",
+            "selected serverless account has exhausted its usage quota",
+            "out of quota",
+        ),
+        (
+            "502 Bad Gateway",
+            r#"OpenAI API error 400 Bad Request: {"detail":"The model is not supported when using Codex with a ChatGPT account."}"#,
+            "cannot use",
+        ),
+    ] {
+        let mut app = create_test_app();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let mut remote = crate::tui::backend::RemoteConnection::dummy();
+        app.rate_limit_pending_message =
+            Some(test_pending_remote_message("original", false, true, 0));
+        app.auto_poke_incomplete_todos = true;
+        app.handle_server_event(
+            crate::protocol::ServerEvent::Error {
+                id: 11,
+                message: format!(
+                    "turn failed ({status}): turn execution or persistence failed: {detail}"
+                ),
                 retry_after_secs: None,
             },
             &mut remote,
         );
         assert!(app.rate_limit_pending_message.is_none());
         assert!(app.rate_limit_reset.is_none());
+        assert!(!app.auto_poke_incomplete_todos);
         assert!(
             app.display_messages()
                 .iter()
-                .any(|m| m.content.contains("Check the session"))
+                .any(|m| m.content.contains("received your message")
+                    && m.content.contains(hint)
+                    && m.content.contains("/model")),
+            "{detail}"
         );
     }
 }
@@ -536,161 +689,6 @@ fn test_schedule_pending_remote_retry_respects_retry_limit() {
 /// A provider guardrail refusal (e.g. Anthropic stop_reason "refusal") should
 /// arm a one-keypress reroute offer to claude-opus-4-8, carrying the refused
 /// payload so accepting the offer resends it on the stronger route.
-#[test]
-fn test_provider_guardrail_event_offers_opus_reroute_with_resend_payload() {
-    let mut app = create_test_app();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    let mut remote = crate::tui::backend::RemoteConnection::dummy();
-
-    app.is_remote = true;
-    app.remote_provider_name = Some("OpenAI".to_string());
-    app.remote_provider_model = Some("gpt-5.5".to_string());
-    app.remote_model_options = vec![
-        openai_oauth_route("gpt-5.5"),
-        claude_oauth_route("claude-sonnet-4"),
-        claude_oauth_route("claude-opus-4-8"),
-    ];
-    app.rate_limit_pending_message =
-        Some(test_pending_remote_message("please help", false, false, 0));
-    app.last_submitted_input = Some("please help".to_string());
-
-    app.handle_server_event(
-        crate::protocol::ServerEvent::ProviderGuardrail {
-            stop_reason: Some("refusal".to_string()),
-            message: "Provider guardrail stopped the response (stop_reason: refusal). The model declined to answer this request.".to_string(),
-        },
-        &mut remote,
-    );
-
-    let offer = app
-        .pending_fallback_offer
-        .as_ref()
-        .expect("guardrail event should arm a reroute offer");
-    assert_eq!(offer.selection.model, "claude-opus-4-8");
-    assert_eq!(offer.selection.provider_label, "Anthropic");
-    let resend = offer
-        .remote_resend
-        .as_ref()
-        .expect("offer should capture the refused payload for resend");
-    assert_eq!(resend.content, "please help");
-    assert!(
-        app.display_messages()
-            .iter()
-            .any(|m| m.role == "system" && m.content.contains("Reroute available")),
-        "reroute offer message should be shown"
-    );
-    assert!(
-        app.display_messages()
-            .iter()
-            .any(|m| m.role == "system" && m.content.contains("[guardrail]")),
-        "guardrail notice itself should still be shown"
-    );
-}
-
-/// The reroute offer must prefer native Anthropic auth over aggregator routes
-/// that also expose claude-opus-4-8.
-#[test]
-fn test_guardrail_reroute_prefers_native_anthropic_route() {
-    let mut app = create_test_app();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    let mut remote = crate::tui::backend::RemoteConnection::dummy();
-
-    app.is_remote = true;
-    app.remote_provider_name = Some("OpenAI".to_string());
-    app.remote_provider_model = Some("gpt-5.5".to_string());
-    app.remote_model_options = vec![
-        openai_oauth_route("gpt-5.5"),
-        crate::provider::ModelRoute {
-            model: "claude-opus-4-8".to_string(),
-            provider: "OpenRouter".to_string(),
-            api_method: "openrouter".to_string(),
-            available: true,
-            detail: String::new(),
-            usage: None,
-            cheapness: None,
-        },
-        claude_oauth_route("claude-opus-4-8"),
-    ];
-
-    app.handle_server_event(
-        crate::protocol::ServerEvent::ProviderGuardrail {
-            stop_reason: Some("refusal".to_string()),
-            message: "refused".to_string(),
-        },
-        &mut remote,
-    );
-
-    let offer = app
-        .pending_fallback_offer
-        .as_ref()
-        .expect("guardrail event should arm a reroute offer");
-    assert_eq!(offer.selection.provider_label, "Anthropic");
-    assert_eq!(offer.selection.api_method, "claude-oauth");
-}
-
-/// No reroute offer when the session is already on claude-opus-4-8: there is
-/// nothing stronger to hop to, so only the guardrail notice should appear.
-#[test]
-fn test_guardrail_reroute_not_offered_when_already_on_opus() {
-    let mut app = create_test_app();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    let mut remote = crate::tui::backend::RemoteConnection::dummy();
-
-    app.is_remote = true;
-    app.remote_provider_name = Some("Anthropic".to_string());
-    app.remote_provider_model = Some("claude-opus-4-8".to_string());
-    app.remote_model_options = vec![
-        claude_oauth_route("claude-opus-4-8"),
-        claude_oauth_route("claude-sonnet-4"),
-    ];
-
-    app.handle_server_event(
-        crate::protocol::ServerEvent::ProviderGuardrail {
-            stop_reason: Some("refusal".to_string()),
-            message: "refused".to_string(),
-        },
-        &mut remote,
-    );
-
-    assert!(
-        app.pending_fallback_offer.is_none(),
-        "no reroute offer when already on the reroute target"
-    );
-    assert!(
-        app.display_messages()
-            .iter()
-            .any(|m| m.role == "system" && m.content.contains("[guardrail]")),
-        "guardrail notice should still be shown"
-    );
-}
-
-/// No reroute offer when no claude-opus-4-8 route exists in the catalog.
-#[test]
-fn test_guardrail_reroute_not_offered_without_opus_route() {
-    let mut app = create_test_app();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    let mut remote = crate::tui::backend::RemoteConnection::dummy();
-
-    app.is_remote = true;
-    app.remote_provider_name = Some("OpenAI".to_string());
-    app.remote_provider_model = Some("gpt-5.5".to_string());
-    app.remote_model_options = vec![openai_oauth_route("gpt-5.5"), openai_oauth_route("gpt-5.4")];
-
-    app.handle_server_event(
-        crate::protocol::ServerEvent::ProviderGuardrail {
-            stop_reason: Some("refusal".to_string()),
-            message: "refused".to_string(),
-        },
-        &mut remote,
-    );
-
-    assert!(app.pending_fallback_offer.is_none());
-}
-
 #[test]
 fn test_info_widget_data_includes_connection_type() {
     let mut app = create_test_app();

@@ -9,6 +9,9 @@ use crate::tui::connection_type_icon;
 use ratatui::prelude::*;
 #[path = "ui_header/account_router.rs"]
 mod account_router;
+pub(in crate::tui) use account_router::limits as startup_limits;
+#[cfg(test)]
+pub(crate) use account_router::set_test_logins;
 
 /// UI chrome is single-line. Budget the same trailing cell as the transcript
 /// preparer so even an exactly-full header cannot acquire a continuation row.
@@ -225,12 +228,7 @@ impl Drop for ChangelogEntriesOverrideGuard {
     }
 }
 
-pub(super) fn account_router_generation() -> u64 {
-    if crate::tui::is_ssh_remote() {
-        return 0;
-    }
-    account_router::generation()
-}
+pub(super) use account_router::generation as account_router_generation;
 
 pub(crate) fn capitalize(s: &str) -> String {
     let mut chars = s.chars();

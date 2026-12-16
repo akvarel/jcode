@@ -2,6 +2,53 @@
 
 use super::*;
 
+const QUOTA_SEPARATOR: &str = "  ";
+
+pub(super) fn inline_account_row(
+    mut identity: Line<'static>,
+    quotas: Vec<Line<'static>>,
+) -> Line<'static> {
+    if quotas.is_empty() {
+        return identity;
+    }
+    // Keep status/error and banked-reset telemetry after the quotas, so fitting
+    // cannot sacrifice a model window just to retain a countdown.
+    let suffix = identity.spans.split_off(3);
+    for quota in quotas {
+        identity.spans.push(Span::styled(
+            QUOTA_SEPARATOR,
+            Style::default().fg(dim_color()),
+        ));
+        identity.spans.extend(quota.spans);
+    }
+    identity.spans.extend(suffix);
+    identity
+}
+
+pub(super) fn priority_row(mut row: Line<'static>, priority: u32, tiers: &[u32]) -> Line<'static> {
+    let rank = tiers.binary_search(&priority).unwrap_or(0);
+    let dimming = if tiers.len() < 2 {
+        0
+    } else {
+        rank * 40 / (tiers.len() - 1)
+    };
+    // Only decorate the identity span. Arrows, status dots and the info widget's
+    // usage-limit bars retain their established glyphs and colors.
+    if let Some(identity) = row.spans.get_mut(2)
+        && dimming > 0
+        && let Some(base) = identity.style.fg
+    {
+        let (r, g, b) = match base {
+            Color::Rgb(r, g, b) => (r, g, b),
+            Color::Indexed(index) => jcode_tui_style::indexed_to_rgb(index),
+            _ => return row,
+        };
+        let scale = |value: u8| (usize::from(value) * (100 - dimming) / 100) as u8;
+        identity.style = identity.style.fg(Color::Rgb(scale(r), scale(g), scale(b)));
+    }
+    row
+}
+
 pub(super) fn inventory_lines(
     auth: &AuthStatus,
     active: ActiveCredentialOverrides,
@@ -49,7 +96,13 @@ pub(super) fn inventory_lines(
             && credential == Some(ActiveCredential::OAuth);
         let usage =
             crate::usage::cached_account_usage_status_snapshot(usage_provider, &account.label);
-        let quotas = match usage.as_ref() {
+        let display_usage = usage
+            .as_ref()
+            .or_else(|| inventory.pending_limits(account.provider, &account.label));
+        // An expired login cannot serve (and is not uploaded to serverless),
+        // so old cached quota bars would wrongly suggest it is usable.
+        let quotas = match display_usage {
+            _ if expired => Vec::new(),
             Some(usage) => {
                 remaining_bars(usage, crate::config::config().display.usage_display_used())
             }
@@ -61,7 +114,17 @@ pub(super) fn inventory_lines(
             format!("{name:<9} {}", masked_identity(account.email.as_deref())),
             is_current,
         );
-        if quotas.is_empty() || usage.as_ref().is_some_and(|usage| usage.error.is_some()) {
+        if expired {
+            row.spans
+                .push(Span::styled(" · ", Style::default().fg(dim_color())));
+            row.spans.push(Span::styled(
+                format!("login expired, /login {}", account.provider),
+                Style::default().fg(auth_dot_color(AuthState::Expired)),
+            ));
+        } else if usage.is_none() && !quotas.is_empty() {
+            row.spans
+                .push(Span::styled(" · cached", Style::default().fg(dim_color())));
+        } else if quotas.is_empty() || usage.as_ref().is_some_and(|usage| usage.error.is_some()) {
             row.spans
                 .push(Span::styled(" · ", Style::default().fg(dim_color())));
             row.spans.push(Span::styled(
@@ -351,6 +414,44 @@ pub(in super::super) fn fit_account_row(mut row: Line<'static>, budget: usize) -
     jcode_tui_render::truncate_line_with_ellipsis_to_width(&row, budget)
 }
 
+/// Test-only fixture: render the router from these `(provider, label, email)`
+/// logins, in priority order, instead of the saved auth files.
+#[cfg(test)]
+pub(crate) fn set_test_logins(logins: &[(&'static str, &str, &str)]) {
+    if logins.is_empty() {
+        *TEST_INVENTORY.lock().unwrap() = None;
+        return;
+    }
+    let mut inventory = Inventory {
+        logins: logins
+            .iter()
+            .map(|(provider, label, email)| OAuthLogin {
+                provider,
+                label: (*label).into(),
+                email: Some((*email).into()),
+                active: true,
+            })
+            .collect(),
+        pool: AccountPool {
+            members: logins
+                .iter()
+                .map(|(provider, label, _)| account_key(provider, Some(label)))
+                .collect(),
+            priorities: logins
+                .iter()
+                .zip(1..)
+                .map(|((provider, label, _), priority)| {
+                    (account_key(provider, Some(label)), priority)
+                })
+                .collect(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    inventory.startup_limits = limits::load(&inventory.logins);
+    *TEST_INVENTORY.lock().unwrap() = Some(Arc::new(inventory));
+}
+
 pub(super) fn load_inventory() -> Inventory {
     // Local auth files only. Retain metadata, never access/refresh tokens.
     let now = chrono::Utc::now().timestamp_millis();
@@ -404,6 +505,7 @@ pub(super) fn load_inventory() -> Inventory {
         pool.priorities.insert(key, priority);
     }
     Inventory {
+        startup_limits: limits::load(&logins),
         logins,
         pool,
         expired,
@@ -661,13 +763,13 @@ fn vault_key_label(key: &str) -> String {
     }
 }
 
-/// Put the location glyph right after the status dot, keeping its color so
-/// the dot still carries health and the glyph only carries location.
+/// Replace the status dot with the location glyph, keeping the dot's color so
+/// the glyph carries health (color) and location (shape).
 pub(super) fn insert_location_glyph(line: &mut Line<'static>, location: Location) {
     // Fold the glyph into the dot span (same color) so the identity stays at
     // span index 2, which priority dimming, quota inlining and fitting rely on.
     if let Some(dot) = line.spans.get_mut(1) {
-        dot.content = format!("{} {}", dot.content, location.glyph()).into();
+        dot.content = location.glyph().into();
     }
 }
 
@@ -697,11 +799,11 @@ mod location_tests {
     }
 
     #[test]
-    fn location_glyph_follows_dot_and_keeps_color() {
+    fn location_glyph_replaces_dot_and_keeps_color() {
         let mut line = detail(AuthState::Available, "anthropic API key".into(), false);
         let dot_color = line.spans[1].style.fg;
         insert_location_glyph(&mut line, Location::Both);
-        assert_eq!(line.spans[1].content, "● ⇅");
+        assert_eq!(line.spans[1].content, "⇅");
         assert_eq!(line.spans[1].style.fg, dot_color);
         assert!(line.spans[2].content.contains("anthropic"));
         assert_eq!(vault_key_label("claude:work"), "anthropic work");

@@ -31,6 +31,56 @@ fn kind(decision: &Decision) -> Option<FollowUpKind> {
     decision.follow_up.as_ref().map(|f| f.kind)
 }
 
+#[test]
+fn related_directions_only_continue_as_real_pending_todos() {
+    let mut state = snapshot(vec![
+        todo("Ship", "completed"),
+        todo("Check readback", "pending"),
+    ]);
+    state.plan.future_work = vec![
+        crate::FutureDirection {
+            name: "Check readback".into(),
+            relevance: crate::IntentRelevance::Related,
+            promoted_in: Some(1),
+        },
+        crate::FutureDirection {
+            name: "Old suggestion".into(),
+            relevance: crate::IntentRelevance::Related,
+            promoted_in: None,
+        },
+    ];
+    let mut legacy = serde_json::json!(FollowUpPolicy::new(true));
+    legacy["related_review"] = serde_json::json!({"anchor":"Ship", "rounds":1, "seen":[]});
+    let mut policy: FollowUpPolicy = serde_json::from_value(legacy).unwrap();
+    assert!(
+        !serde_json::json!(policy)
+            .as_object()
+            .unwrap()
+            .contains_key("related_review")
+    );
+    let poke = policy.decide_after_turn(&state, true).follow_up.unwrap();
+    assert_eq!(poke.kind, FollowUpKind::IncompleteTodos);
+    assert!(poke.message.contains("Check readback"));
+    assert!(!poke.message.contains("Old suggestion"));
+    state.todos[1].status = "completed".into();
+    assert!(policy.decide_after_turn(&state, true).follow_up.is_none());
+    assert_eq!(
+        kind(&FollowUpPolicy::new(true).decide(&state)),
+        Some(FollowUpKind::FinalResponse)
+    );
+}
+
+#[test]
+fn original_related_review_remains_a_synthetic_reminder() {
+    let old = crate::wrap_auto_poke_reminder(
+        "Review these related directions against the original user request. Use the todo tool's add field for unfinished, authorized actions that directly advance it. Keep their names and continue the work. Skip duplicates, optional extras and new scope.\n- [related] \"Check readback\"",
+    );
+    assert_eq!(
+        crate::auto_poke_display_summary(&old),
+        Some(crate::directions::REVIEW_NOTICE)
+    );
+}
+
 fn assert_skipped(decision: Decision, reason: &str) {
     assert!(decision.follow_up.is_none());
     assert!(
@@ -193,7 +243,7 @@ fn removed_item_blockers_never_pause_work() {
 }
 
 #[test]
-fn running_dependencies_pause_without_consuming_budget_or_reviews() {
+fn running_dependencies_pause_without_consuming_reviews() {
     let mut policy = FollowUpPolicy::new(true);
     let mut state = snapshot(vec![TodoItem {
         step_blocker: None,
@@ -202,8 +252,6 @@ fn running_dependencies_pause_without_consuming_budget_or_reviews() {
         waiting_on: vec!["build".into()],
         ..todo("validate", "in_progress")
     }]);
-    // First exhaust the actionable budget, then explicitly wait. Resolution
-    // must get a fresh budget even though the todo payload did not change.
     for _ in 0..INCOMPLETE_TODO_MAX_ATTEMPTS {
         assert_eq!(
             kind(&policy.decide(&state)),
@@ -291,7 +339,7 @@ fn disabled_policy_never_follows_up() {
 }
 
 #[test]
-fn pokes_count_down_ten_attempts_per_distinct_state() {
+fn unchanged_todos_keep_poking_until_disabled() {
     let mut policy = FollowUpPolicy::new(true);
     let open = snapshot(vec![todo("a", "pending"), todo("b", "in_progress")]);
     let first = policy.decide(&open);
@@ -366,28 +414,6 @@ fn incomplete_budget_resets_after_clear_and_explicit_cycle_reset() {
     assert_skipped(policy.decide(&open), "auto-poke is off");
     let changed = snapshot(vec![todo("changed", "pending")]);
     assert_skipped(policy.decide(&changed), "auto-poke is off");
-}
-
-#[test]
-fn incomplete_budget_tracks_open_item_state_not_just_count() {
-    let mut budget = IncompleteTodoBudget::default();
-    let mut todos = vec![todo("a", "pending"), done("b", ConfidenceState::Verified)];
-    for _ in 0..INCOMPLETE_TODO_MAX_ATTEMPTS {
-        assert!(budget.allow_follow_up(&todos));
-    }
-    assert!(!budget.allow_follow_up(&todos));
-    // Unrelated completed-item wording does not buy more retries.
-    todos[1].content = "new completed wording".into();
-    assert!(!budget.allow_follow_up(&todos));
-    todos[0].status = "in_progress".into();
-    for _ in 0..INCOMPLETE_TODO_MAX_ATTEMPTS {
-        assert!(budget.allow_follow_up(&todos));
-    }
-    assert!(!budget.allow_follow_up(&todos));
-    todos[0].status = "cancelled".into();
-    assert!(budget.allow_follow_up(&todos));
-    todos[0].status = "in_progress".into();
-    assert!(budget.allow_follow_up(&todos));
 }
 
 #[test]
@@ -1113,69 +1139,4 @@ fn intermediate_report_advances_saved_plan_until_verification_or_real_blocker() 
     assert_eq!(policy.resume_idle_plan(&snapshot), Decision::default());
 }
 
-#[test]
-fn verified_dev_dispatch_releases_only_pdf_step_without_new_prompt() {
-    let mut snapshot = snapshot(vec![
-        TodoItem {
-            id: "pdf".into(),
-            group: Some("pdf".into()),
-            stage: Some(1),
-            content: "Verify full PDF cycle".into(),
-            status: "pending".into(),
-            step_blocker: Some(crate::TodoStepBlocker {
-                reason: "Authenticated DEV dispatch was unavailable".into(),
-                verification_step: "dispatch".into(),
-            }),
-            ..Default::default()
-        },
-        TodoItem {
-            id: "dispatch".into(),
-            group: Some("probe".into()),
-            stage: Some(1),
-            content: "Probe DEV dispatch".into(),
-            status: "pending".into(),
-            ..Default::default()
-        },
-    ]);
-    snapshot.plan.user_intention = Some("Verify document intake on DEV".into());
-    snapshot.goals.push(TodoGoal {
-        group: Some("pdf".into()),
-        delivery_state: Some(DeliveryState::Undelivered),
-        ..Default::default()
-    });
-    let mut policy = FollowUpPolicy::new(true);
-    let prompt = policy
-        .resume_idle_plan(&snapshot)
-        .follow_up
-        .unwrap()
-        .message;
-    assert!(prompt.contains("Probe DEV dispatch"));
-    assert!(!prompt.contains("Verify full PDF cycle"));
-    snapshot.todos[1].status = "completed".into();
-    assert!(
-        policy.resume_idle_plan(&snapshot).follow_up.is_none(),
-        "completion alone is not evidence"
-    );
-    snapshot.todos[1].details = Some("Authenticated DEV POST /dispatch returned HTTP 204".into());
-    snapshot.todos[1].completion_confidence = Some(ConfidenceState::Verified);
-    let prompt = policy
-        .resume_idle_plan(&snapshot)
-        .follow_up
-        .unwrap()
-        .message;
-    assert!(prompt.contains("Verify full PDF cycle"));
-    assert_eq!(
-        snapshot.goals[0].delivery_state,
-        Some(DeliveryState::Undelivered)
-    );
-    assert!(is_incomplete_todo(&snapshot.todos[0]));
-    snapshot.todos[1].status = "pending".into();
-    assert!(unresolved_step_blocker(&snapshot.todos[0], &snapshot.todos).is_some());
-}
-
-#[test]
-fn incomplete_budget_accepts_legacy_todo_item_fingerprint() {
-    let legacy = r#"{"fingerprint":[{"content":"x","status":"pending","priority":"high","id":"a"}],"attempts":2}"#;
-    let budget: IncompleteTodoBudget = serde_json::from_str(legacy).expect("legacy budget");
-    assert_eq!(budget.attempts_used(), 2);
-}
+include!("followup_step_blocker_tests.rs");
