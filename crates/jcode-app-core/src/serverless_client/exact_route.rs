@@ -12,7 +12,51 @@ pub(super) struct Selection {
     pub reasoning_effort: Option<String>,
 }
 
+/// Native vault routes are not arbitrary OpenAI-compatible endpoints. Reject
+/// known mismatches without turning the offline catalog into an allowlist.
+pub(super) fn compatible(provider: &str, method: Option<&str>, model: &str) -> bool {
+    if model == jcode_provider_core::CHATGPT_WEB_MODEL {
+        return false;
+    }
+    if matches!(
+        (
+            provider,
+            jcode_provider_core::core_provider_for_model(model)
+        ),
+        ("openai", Some("claude" | "gemini")) | ("anthropic", Some("openai" | "gemini"))
+    ) {
+        return false;
+    }
+    !(method.is_some_and(|m| {
+        matches!(
+            jcode_provider_core::ModelRouteApiMethod::parse(m),
+            jcode_provider_core::ModelRouteApiMethod::OpenAIOAuth
+        )
+    }) && jcode_provider_core::is_openai_api_only_pro_model(model))
+}
+
+impl super::ServerlessGatewayProvider {
+    pub(super) fn lock_selection(&self) -> std::sync::MutexGuard<'_, Selection> {
+        self.selection.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 impl Selection {
+    pub(super) fn available_efforts(&self) -> Vec<&'static str> {
+        jcode_provider_core::inferred_reasoning_efforts(
+            Some(&self.provider),
+            self.route.as_ref().map(|route| route.model.as_str()),
+        )
+    }
+
+    pub(super) fn effective_effort(&self) -> Option<String> {
+        self.reasoning_effort.clone().or_else(|| {
+            self.available_efforts()
+                .contains(&"persistent")
+                .then(|| "persistent".into())
+        })
+    }
+
     pub fn new(provider: String) -> Self {
         Self {
             provider,
@@ -84,7 +128,11 @@ impl Selection {
             !model.chars().any(char::is_control),
             "Invalid serverless model"
         );
-        Ok(Self {
+        ensure!(
+            compatible(&provider, method.as_deref(), &model),
+            "Model '{model}' cannot use this {provider} route. Choose a compatible model and account with /model. No request was sent."
+        );
+        let mut next = Self {
             provider,
             route: Some(TurnRoute {
                 model,
@@ -93,8 +141,14 @@ impl Selection {
             // A model-only change retains the current account policy as well
             // as its credential. Only an explicit route selection pins it.
             allow_account_failover: model_only && self.allow_account_failover,
-            reasoning_effort: self.reasoning_effort.clone(),
-        })
+            reasoning_effort: None,
+        };
+        next.reasoning_effort = self.reasoning_effort.clone().filter(|effort| {
+            let levels = next.available_efforts();
+            // Preserve ordinary effort on unknown aliases, never carry Astra mode across routes.
+            levels.contains(&effort.as_str()) || (levels.is_empty() && effort != "persistent")
+        });
+        Ok(next)
     }
 
     pub fn account_label(&self) -> Option<String> {
@@ -128,14 +182,149 @@ mod tests {
 
     fn gateway() -> super::super::ServerlessGatewayProvider {
         super::super::ServerlessGatewayProvider {
+            inference: None,
             gateway_url: "https://runtime.jcode.sh".into(),
             grant: "test-grant".into(),
             grant_lifecycle: None,
             selection: std::sync::Mutex::new(Selection::new("anthropic".into())),
             served_account: Default::default(),
+            interrupts: Default::default(),
             execution: super::super::exec_worker::ExecutionWorker::new(
                 std::env::current_dir().unwrap(),
             ),
+        }
+    }
+
+    #[test]
+    fn incompatible_model_never_replaces_the_saved_route() {
+        let provider = gateway();
+        provider.set_model("openai-oauth@work:gpt-future").unwrap();
+        for wrong in [
+            "claude-opus-5-5",
+            "openai-oauth@work:claude-opus-5-5",
+            "gpt-5.4-pro",
+            jcode_provider_core::CHATGPT_WEB_MODEL,
+        ] {
+            assert!(
+                provider
+                    .set_model(wrong)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("/model")
+            );
+            assert_eq!(provider.model(), "gpt-future");
+            assert_eq!(provider.oauth_account_label().as_deref(), Some("work"));
+        }
+        provider.set_model("future-alias-2099").unwrap();
+        provider.set_model("openai-api:gpt-5.4-pro").unwrap();
+        provider
+            .set_model("claude-oauth@other:claude-opus-5-5")
+            .unwrap();
+        assert!(provider.set_model("gpt-future").is_err());
+    }
+
+    #[tokio::test]
+    async fn serverless_split_restores_account_policy_not_just_the_label() {
+        use crate::{agent::Agent, session::Session, tool::Registry};
+        use std::sync::Arc;
+
+        let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().unwrap();
+        for automatic in [false, true] {
+            let original = Arc::new(gateway());
+            original.set_model("openai-oauth@a:gpt-future").unwrap();
+            original.selection.lock().unwrap().allow_account_failover = automatic;
+            let mut parent = Agent::new(original, Registry::empty());
+            parent.persist_session_now().unwrap();
+            let (child, _) = crate::server::fork_session(parent.session_id(), None).unwrap();
+
+            let relay = Arc::new(gateway());
+            // The fresh process can start with the opposite policy.
+            relay.selection.lock().unwrap().allow_account_failover = !automatic;
+            let mut agent = Agent::new_with_session(
+                relay.clone(),
+                Registry::empty(),
+                Session::load(&child).unwrap(),
+                None,
+            );
+            agent.ensure_session_lease().unwrap();
+            assert_eq!(relay.oauth_account_label().as_deref(), Some("a"));
+            assert_eq!(
+                relay.selection.lock().unwrap().allow_account_failover,
+                automatic
+            );
+            agent.set_model("gpt-future-2").unwrap();
+            assert_eq!(
+                relay.selection.lock().unwrap().allow_account_failover,
+                automatic
+            );
+            agent.set_model("openai-oauth@a:gpt-future-2").unwrap();
+            assert!(!relay.selection.lock().unwrap().allow_account_failover);
+            assert!(!agent.session_for_split().allow_account_failover);
+            agent.enable_account_failover().unwrap();
+            assert!(relay.automatic_account_failover());
+            assert!(agent.session_for_split().allow_account_failover);
+            assert!(Session::load(&child).unwrap().allow_account_failover);
+            assert_eq!(relay.model(), "gpt-future-2");
+            assert_eq!(relay.oauth_account_label().as_deref(), Some("a"));
+        }
+    }
+
+    #[tokio::test]
+    async fn serverless_auto_account_refuses_a_different_live_route_or_model() {
+        let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().unwrap();
+        let relay = std::sync::Arc::new(gateway());
+        relay.set_model("openai-oauth@a:gpt-future").unwrap();
+        let mut agent = crate::agent::Agent::new(relay.clone(), crate::tool::Registry::empty());
+        for live in ["openai-oauth@b:gpt-future", "openai-oauth@a:gpt-other"] {
+            relay.set_model(live).unwrap();
+            assert!(agent.enable_account_failover().is_err());
+            assert!(!relay.automatic_account_failover());
+            let saved = agent.session_for_split();
+            assert_eq!(saved.model.as_deref(), Some("gpt-future"));
+            assert_eq!(saved.route_api_method.as_deref(), Some("openai-oauth@a"));
+            assert!(!saved.allow_account_failover);
+        }
+        relay.set_model("openai-oauth@a:gpt-future").unwrap();
+        let mut missing = agent.session_for_split().clone();
+        missing.model = None;
+        let err = missing.enable_account_failover(relay.as_ref()).unwrap_err();
+        assert!(err.to_string().contains("Select a serverless model"));
+        assert!(!relay.automatic_account_failover());
+        assert!(!missing.allow_account_failover);
+    }
+
+    #[tokio::test]
+    async fn serverless_bare_provider_after_api_does_not_repin_a_credential_on_fork() {
+        use crate::{agent::Agent, session::Session, tool::Registry};
+        use std::sync::Arc;
+        let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().unwrap();
+        let mut agent = Agent::new(Arc::new(gateway()), Registry::empty());
+        agent.set_model("openai-api:gpt-future").unwrap();
+        agent.set_model("openai:gpt-future").unwrap();
+        agent.persist_session_now().unwrap();
+        let (id, _) = crate::server::fork_session(agent.session_id(), None).unwrap();
+        let child = Session::load(&id).unwrap();
+        assert_eq!(child.route_api_method, None);
+        assert_eq!(child.provider_key.as_deref(), Some("openai"));
+        let relay = Arc::new(gateway());
+        let _child = Agent::new_with_session(relay.clone(), Registry::empty(), child, None);
+        assert_eq!(relay.model(), "gpt-future");
+        assert_eq!(relay.active_route_api_method(), None);
+        assert_eq!(relay.selection.lock().unwrap().provider, "openai");
+    }
+
+    #[tokio::test]
+    async fn serverless_auto_account_never_enrolls_manual_routes_or_unlabelled_credentials() {
+        let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().unwrap();
+        let mut pool = crate::auth::account_pool::AccountPool::default();
+        pool.excluded.push("openai:manual".into());
+        pool.save().unwrap();
+        let relay = std::sync::Arc::new(gateway());
+        let mut agent = crate::agent::Agent::new(relay.clone(), crate::tool::Registry::empty());
+        for method in ["openai-api", "openai-oauth", "openai-oauth@manual"] {
+            agent.set_model(&format!("{method}:gpt-future")).unwrap();
+            assert!(agent.enable_account_failover().is_err());
+            assert!(!relay.automatic_account_failover());
         }
     }
 
@@ -170,6 +359,25 @@ mod tests {
                 .to_string()
                 .contains("Saved account 'claude-otter'")
         );
+    }
+
+    #[test]
+    fn serverless_persistent_effort_is_model_scoped() {
+        let provider = gateway();
+        provider
+            .set_model("openai-oauth@personal:gpt-6.3-astra")
+            .unwrap();
+        assert_eq!(provider.reasoning_effort().as_deref(), Some("persistent"));
+        provider.set_reasoning_effort("low").unwrap();
+        assert_eq!(provider.reasoning_effort().as_deref(), Some("low"));
+        provider.set_reasoning_effort("persistent").unwrap();
+        assert!(provider.set_reasoning_effort("minimal").is_err());
+        assert_eq!(provider.reasoning_effort().as_deref(), Some("persistent"));
+        provider
+            .set_model("claude-oauth@claude-otter:claude-opus-5-5")
+            .unwrap();
+        assert_eq!(provider.reasoning_effort(), None);
+        assert!(provider.set_reasoning_effort("persistent").is_err());
     }
 
     #[test]

@@ -5,6 +5,8 @@ use snapshot_policy::{reusable_context_snapshot, startup_usage_slot_pending};
 use super::*;
 #[path = "tui_state_widget_usage.rs"]
 mod widget_usage;
+#[cfg(test)]
+use widget_usage::{remote_oauth_widget_usage, remote_oauth_widget_usage_for_route};
 
 use crate::tui::TuiState as _;
 use std::cell::RefCell;
@@ -74,62 +76,6 @@ fn remote_oauth_account_label<'a>(
     server_label
         .filter(|label| !label.is_empty() && !label.chars().any(char::is_control))
         .or_else(|| route_api_method.and_then(jcode_provider_core::oauth_account_label))
-}
-
-fn remote_oauth_widget_usage_for_route(
-    provider: crate::tui::info_widget::UsageProvider,
-    route_api_method: Option<&str>,
-    server_label: Option<&str>,
-    quota_rejected: bool,
-    output_tps: Option<f32>,
-    lookup: impl FnOnce(&str) -> Option<crate::usage::AccountUsageSnapshot>,
-) -> crate::tui::info_widget::UsageInfo {
-    let snapshot = remote_oauth_account_label(server_label, route_api_method).and_then(lookup);
-    remote_oauth_widget_usage(provider, snapshot.as_ref(), quota_rejected, output_tps)
-}
-
-fn remote_oauth_widget_usage(
-    provider: crate::tui::info_widget::UsageProvider,
-    snapshot: Option<&crate::usage::AccountUsageSnapshot>,
-    quota_rejected: bool,
-    output_tps: Option<f32>,
-) -> crate::tui::info_widget::UsageInfo {
-    use crate::tui::info_widget::UsageInfo;
-    let Some(snapshot) = snapshot else {
-        return UsageInfo {
-            provider,
-            output_tps,
-            limit_reached: quota_rejected,
-            ..Default::default()
-        };
-    };
-    UsageInfo {
-        provider,
-        account_hint: snapshot
-            .email
-            .as_deref()
-            .map(crate::tui::app::helpers::mask_email),
-        primary_limit_label: snapshot.five_hour_ratio.and(snapshot.primary_label.clone()),
-        five_hour: snapshot.five_hour_ratio.unwrap_or(0.0),
-        // The cache stores the first available reset, not which window it belongs to.
-        five_hour_resets_at: snapshot
-            .five_hour_ratio
-            .filter(|_| snapshot.seven_day_ratio.is_none())
-            .and(snapshot.resets_at.clone()),
-        secondary_limit_label: snapshot
-            .seven_day_ratio
-            .and(snapshot.secondary_label.clone()),
-        seven_day: snapshot.seven_day_ratio.unwrap_or(0.0),
-        seven_day_resets_at: snapshot
-            .seven_day_ratio
-            .filter(|_| snapshot.five_hour_ratio.is_none())
-            .and(snapshot.resets_at.clone()),
-        output_tps,
-        limit_reached: quota_rejected,
-        available: snapshot.error.is_none()
-            && (snapshot.five_hour_ratio.is_some() || snapshot.seven_day_ratio.is_some()),
-        ..Default::default()
-    }
 }
 
 impl App {
@@ -217,6 +163,21 @@ impl App {
                 );
             }
         }
+        if !crate::tui::is_ssh_remote()
+            && let Some(provider) = provider_name.as_deref()
+            && matches!(
+                provider.to_ascii_lowercase().as_str(),
+                "openai" | "codex" | "openai-oauth"
+            )
+            && let Some(model) = provider_model.as_deref()
+        {
+            let key = jcode_provider_core::model_id::canonical(model);
+            if let Some(snapshot) = crate::provider::cached_openai_reasoning_efforts()
+                && let Some(levels) = snapshot.get(&key)
+            {
+                return jcode_provider_core::reasoning::openai_model_efforts(&key, Some(levels));
+            }
+        }
         inferred_reasoning_efforts(provider_name.as_deref(), provider_model.as_deref())
     }
 
@@ -258,7 +219,14 @@ impl App {
                 || provider.contains("codex")
                 || model.starts_with("gpt-")
             {
-                cfg.openai_reasoning_effort.clone()
+                cfg.openai_reasoning_effort.clone().or_else(|| {
+                    let levels = jcode_provider_core::inferred_reasoning_efforts(
+                        Some(&provider),
+                        Some(&model),
+                    );
+                    jcode_provider_core::reasoning::preferred_openai_effort(&levels)
+                        .map(str::to_owned)
+                })
             } else {
                 None
             }
@@ -532,47 +500,17 @@ impl App {
             self.provider.active_oauth_account_email()
         }
     }
-
-    /// Masked email of the OAuth account this session's requests use. Comes
-    /// from the session's own credential, never the global active login.
-    fn widget_account_hint(&self, provider: WidgetProviderKind) -> Option<String> {
-        if crate::tui::is_ssh_remote() {
-            return None;
-        }
-        let email = if self.is_remote {
-            self.remote_provider_oauth_email
-                .as_ref()
-                .map(|email| email.as_str().to_string())
-        } else if provider == WidgetProviderKind::OpenAI {
-            // Same lookup the local OpenAI usage path already performs.
-            self.openai_widget_account_email()
-        } else {
-            None
-        };
-        email
-            .filter(|email| !email.trim().is_empty())
-            .map(|email| crate::tui::app::helpers::mask_email(&email))
-    }
-
-    fn widget_usage_info(
-        &self,
-        route: WidgetRouteInfo,
-        auth_method: crate::tui::info_widget::AuthMethod,
-    ) -> Option<crate::tui::info_widget::UsageInfo> {
-        let mut info = self.widget_usage_info_inner(route, auth_method)?;
-        if matches!(
-            info.provider,
-            crate::tui::info_widget::UsageProvider::OpenAI
-                | crate::tui::info_widget::UsageProvider::Anthropic
-        ) && let Some(hint) = self.widget_account_hint(route.provider)
-        {
-            info.account_hint = Some(hint);
-        }
-        Some(info)
-    }
 }
 
 impl crate::tui::TuiState for App {
+    fn remote_machine(&self) -> Option<String> {
+        if self.is_replay {
+            // A replay shows where the recorded session ran, never this viewer.
+            return self.replay_facts().and_then(|f| f.machine.clone());
+        }
+        crate::tui::ssh_remote_host().or_else(crate::tui::serverless_runtime_label)
+    }
+
     fn hibernation_frame(&self) -> Option<&ratatui::buffer::Buffer> {
         self.idle_hibernation.frame.as_ref()
     }
@@ -654,6 +592,16 @@ impl crate::tui::TuiState for App {
         self.pinned_todos_payload_ref()
     }
 
+    fn has_live_todo_worker(&self) -> bool {
+        self.live_todo_worker_session.as_deref().is_some_and(|id| {
+            Some(id)
+                == self
+                    .active_client_session_id()
+                    .or(self.resume_session_id.as_deref())
+                && (self.pinned_todos_payload.is_some() || self.latest_todo_card_index().is_some())
+        })
+    }
+
     fn pinned_todos_expanded(&self) -> bool {
         self.pinned_todos_expanded
     }
@@ -717,10 +665,18 @@ impl crate::tui::TuiState for App {
     }
 
     fn input_image_attached(&self, number: usize) -> bool {
+        self.input_has_attachment("image", number)
+    }
+
+    fn input_has_attachment(&self, kind: &str, number: usize) -> bool {
         number
             .checked_sub(1)
             .and_then(|index| self.pending_images.get(index))
-            .is_some_and(|(media_type, data)| !media_type.is_empty() && !data.is_empty())
+            .is_some_and(|(media_type, data)| {
+                !media_type.is_empty()
+                    && !data.is_empty()
+                    && crate::tui::attachment::kind(media_type) == kind
+            })
     }
 
     fn cursor_pos(&self) -> usize {
@@ -1344,7 +1300,7 @@ impl crate::tui::TuiState for App {
                                 + encrypted_content.as_ref().map(String::len).unwrap_or(0)
                                 + status.as_ref().map(String::len).unwrap_or(0);
                         }
-                        ContentBlock::Image { data, .. } => {
+                        ContentBlock::Image { data, .. } | ContentBlock::Video { data, .. } => {
                             user_chars += data.len();
                         }
                         ContentBlock::OpenAICompaction { encrypted_content } => {
@@ -1458,11 +1414,33 @@ impl crate::tui::TuiState for App {
             // Replay has no historical snapshots for account quotas, repository
             // status, cloud status, or prompt sizing. Unknown is not today's
             // value, and cumulative token totals are not the current context.
+            // Exporter-recorded cumulative cost is a historical fact, unlike
+            // quotas or context size, so it may be shown.
+            let usage_info = self
+                .replay_facts()
+                .and_then(|f| f.cost_usd)
+                .filter(|c| c.is_finite() && *c >= 0.0)
+                .map(|cost| crate::tui::info_widget::UsageInfo {
+                    provider: crate::tui::info_widget::UsageProvider::CostBased,
+                    available: true,
+                    total_cost: cost as f32,
+                    input_tokens: self
+                        .replay_facts()
+                        .and_then(|f| f.input_tokens)
+                        .unwrap_or(0),
+                    output_tokens: self
+                        .replay_facts()
+                        .and_then(|f| f.output_tokens)
+                        .unwrap_or(0),
+                    ..Default::default()
+                });
             return crate::tui::info_widget::InfoWidgetData {
                 model: self.session.model.clone(),
                 provider_name: self.remote_provider_name.clone(),
                 session_name: self.session.short_name.clone(),
                 working_dir: self.session.working_dir.clone(),
+                reasoning_effort: self.session.reasoning_effort.clone(),
+                usage_info,
                 historical_context: true,
                 ..Default::default()
             };

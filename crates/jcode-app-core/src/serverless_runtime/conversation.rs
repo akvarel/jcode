@@ -6,6 +6,7 @@ use crate::session::{Session, StoredMessage};
 use anyhow::{Context, Result, ensure};
 use jcode_serverless::TenantContext;
 use jcode_serverless::gateway::{TurnContext, TurnRequest, TurnResult};
+use std::collections::BTreeMap;
 
 #[derive(Default, serde::Deserialize, serde::Serialize)]
 struct Conversation {
@@ -18,7 +19,7 @@ struct Conversation {
 }
 
 fn read_optional(ctx: &TenantContext, path: &str) -> Result<Option<Vec<u8>>> {
-    match ctx.store.read_scoped(path) {
+    match ctx.store().read_scoped(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error)
             if error
@@ -179,6 +180,7 @@ fn live_event(
     use crate::protocol::ServerEvent as E;
     use jcode_serverless::gateway::LiveTurnEvent as L;
     Some(match event {
+        E::RetryRollback { attempt, max } => L::RetryRollback { attempt, max },
         E::TextDelta { text } if !text.is_empty() => L::Text { text },
         E::ReasoningDelta { text } if !text.is_empty() => L::Reasoning { text },
         E::ReasoningDone { duration_secs } => L::ReasoningDone { duration_secs },
@@ -195,11 +197,22 @@ fn live_event(
                 _ => output,
             },
         },
+        E::SoftInterruptInjected {
+            content,
+            client_ids,
+            ..
+        } => L::Interleaved {
+            content,
+            client_ids,
+        },
         _ => return None,
     })
 }
 
-pub(super) async fn execute(agent: &mut Agent) -> Result<TurnResult> {
+pub(super) async fn execute(
+    agent: &mut Agent,
+    endpoint: Option<std::sync::Arc<super::swarm::Endpoint>>,
+) -> Result<TurnResult> {
     // Run the turn already assembled above. The ordinary capture API appends a
     // text-only user message and would duplicate/drop the native current input.
     let prior_message_ids: std::collections::HashSet<_> = agent
@@ -209,18 +222,107 @@ pub(super) async fn execute(agent: &mut Agent) -> Result<TurnResult> {
         .map(|message| message.id.clone())
         .collect();
     let lease = agent.claim_server_turn()?;
+    if let Some(root) = endpoint.clone() {
+        lease
+            .swarm_nudge
+            .watch(move || root.active_workers_for_root());
+    }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     // Relay display events (text, reasoning, tools) to the live progress so the
     // submitting client renders the remote loop like a local turn.
     let report = jcode_serverless::gateway::live_event_reporter();
-    let mut drain = tokio::spawn(async move {
-        while let Some(event) = rx.recv().await {
-            if let (Some(report), Some(event)) = (&report, live_event(event)) {
+    let preview = jcode_serverless::gateway::live_video_preview_reporter();
+    let report_workers = jcode_serverless::gateway::live_worker_reporter();
+    let session_id = agent.session_id().to_owned();
+    let mut changes = crate::bus::Bus::global().subscribe();
+    let mut drain = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let (Some(report), Some(report_workers)) = (report, report_workers) else {
+            while rx.recv().await.is_some() {}
+            return;
+        };
+        // Worker lane mirrors also publish here, even without a parent tool call.
+        let mut last = None;
+        let sample_workers = || {
+            let workers = endpoint
+                .as_ref()
+                .map_or_else(BTreeMap::new, |e| e.live_statuses());
+            let active = !workers.is_empty();
+            report_workers(workers);
+            active
+        };
+        let mut refresh = || {
+            if let Some(event) = crate::serverless_todos::snapshot_with_workers(
+                &session_id,
+                &mut last,
+                endpoint
+                    .as_ref()
+                    .map_or_else(BTreeMap::new, |e| e.statuses()),
+            ) {
                 report(event);
             }
+            sample_workers()
+        };
+        let mut active = refresh();
+        // Worker counters replace the previous sample. Only card and tool
+        // changes append a Todos event, as required by older clients.
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.reset();
+        loop {
+            tokio::select! {
+                _ = tick.tick(), if active => active = sample_workers(),
+                event = rx.recv() => {
+                    let Some(event) = event else { break };
+                    if let crate::protocol::ServerEvent::StatusDetail { detail } = &event
+                        && detail == crate::message::video::PREVIEW
+                        && let Some(preview) = &preview
+                    {
+                        preview();
+                    }
+                    if let Some(event) = live_event(event) { report(event); }
+                }
+                change = changes.recv() => match change {
+                    Ok(crate::bus::BusEvent::TodoStateStored(id)) if id == session_id => active = refresh(),
+                    Ok(crate::bus::BusEvent::ToolUpdated(event))
+                        if endpoint.as_ref().is_some_and(|e| e.tool_activity(&event)) => active = refresh(),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(e) = &endpoint { e.clear_activity(); }
+                        active = refresh();
+                    }
+                    _ => {}
+                }
+            }
         }
-    });
+        refresh();
+    }));
+    // Move interleaves the client posts mid-turn into the agent's soft
+    // interrupt queue so they land at the next safe point, as in a local turn.
+    // A cancelled gateway future drops its join handles without stopping
+    // their tasks. Keep the pump scoped to the turn instead of detaching it.
+    let mut pumps = tokio::task::JoinSet::new();
+    if let Some(take) = jcode_serverless::gateway::live_interleave_taker() {
+        let queue = agent.soft_interrupt_queue();
+        let session_id = agent.session_id().to_owned();
+        pumps.spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                tick.tick().await;
+                enqueue_interleaves(&session_id, &queue, take());
+            }
+        });
+    }
     let result = agent.continue_turn_after_failover(&lease, None, tx).await;
+    if !pumps.is_empty() {
+        pumps.shutdown().await;
+        // Interleaves that arrived after the last safe point were not
+        // injected. The client restores and resends those as its next turn,
+        // so drop them here rather than replay them twice.
+        agent
+            .soft_interrupt_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.source != jcode_agent_runtime::SoftInterruptSource::User);
+    }
     // Deliver queued events. The sender drops with the turn; the timeout only
     // guards against a stray clone keeping the channel open.
     if tokio::time::timeout(std::time::Duration::from_secs(1), &mut drain)
@@ -230,8 +332,10 @@ pub(super) async fn execute(agent: &mut Agent) -> Result<TurnResult> {
         drain.abort();
     }
     result?;
+    // A fresh agent restores this context next turn. Don't resurrect the
+    // entire transcript that just triggered compaction.
+    let messages = agent.gateway_continuation_history().await;
     let session = agent.session_for_history();
-    let messages = session.messages_for_provider_uncached();
     let response = session
         .messages
         .iter()
@@ -253,9 +357,15 @@ pub(super) async fn execute(agent: &mut Agent) -> Result<TurnResult> {
         served_account: None,
         response,
         context: Some(TurnContext {
+            jarvis: None,
+            worker_owns_loop: false,
+            worker_handles_tools: false,
+            inference_binding: None,
+            feedback_enabled: false,
             submitting_client_env: None,
             route: None,
             allow_account_failover: false,
+            retry_recoverable_rate_limits: false,
             reasoning_effort: session.reasoning_effort.clone(),
             history: messages
                 .iter()
@@ -267,6 +377,28 @@ pub(super) async fn execute(agent: &mut Agent) -> Result<TurnResult> {
     })
 }
 
+fn enqueue_interleaves(
+    session_id: &str,
+    queue: &jcode_agent_runtime::SoftInterruptQueue,
+    pending: Vec<jcode_serverless::gateway::InterleaveRequest>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+    for request in pending {
+        queue.push(jcode_agent_runtime::SoftInterruptMessage {
+            content: request.content,
+            images: request.images,
+            urgent: false,
+            source: jcode_agent_runtime::SoftInterruptSource::User,
+            client_id: request.client_id,
+        });
+    }
+    drop(queue);
+    crate::wait_registry::notify_user_input(session_id);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,10 +408,38 @@ mod tests {
     use jcode_serverless::{SecretString, TenantId};
     use std::sync::{Arc, Mutex};
 
+    #[tokio::test]
+    async fn gateway_asap_wakes_live_wait_after_queueing() {
+        let session = "gateway-asap-wait";
+        let queue = jcode_agent_runtime::SoftInterruptQueue::default();
+        let wake = crate::wait_registry::user_input_arrived(session);
+        tokio::pin!(wake);
+        enqueue_interleaves(session, &queue, vec![]);
+        assert!(futures::poll!(&mut wake).is_pending());
+        enqueue_interleaves(
+            session,
+            &queue,
+            vec![jcode_serverless::gateway::InterleaveRequest {
+                content: "change direction".into(),
+                images: vec![],
+                client_id: Some("asap-1".into()),
+            }],
+        );
+        assert!(futures::poll!(&mut wake).is_ready());
+        let pending = queue.lock().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].source,
+            jcode_agent_runtime::SoftInterruptSource::User
+        );
+        assert_eq!(pending[0].client_id.as_deref(), Some("asap-1"));
+    }
+
     #[derive(Clone, Default)]
     struct ObservingProvider {
         requests: Arc<Mutex<Vec<(Vec<Message>, String)>>>,
         tool_first: bool,
+        reject_first: Option<&'static str>,
     }
 
     #[async_trait::async_trait]
@@ -296,6 +456,11 @@ mod tests {
                 requests.push((messages.to_vec(), system.to_string()));
                 requests.len()
             };
+            if step == 1
+                && let Some(error) = self.reject_first
+            {
+                anyhow::bail!(error);
+            }
             if self.tool_first && step == 1 {
                 return Ok(Box::pin(futures::stream::iter(vec![
                     Ok(StreamEvent::ToolUseStart { id: "gateway-env-1".into(), name: "env".into() }),
@@ -310,6 +475,9 @@ mod tests {
                     stop_reason: Some("end_turn".into()),
                 }),
             ])))
+        }
+        fn supports_compaction(&self) -> bool {
+            self.reject_first.is_some()
         }
         fn name(&self) -> &str {
             "mock-native-conversation"
@@ -327,6 +495,44 @@ mod tests {
                 None => crate::env::remove_var("JCODE_HOME"),
             }
             crate::config::Config::invalidate_cache();
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_retries_context_overflow_and_saves_reduced_history() {
+        let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().unwrap();
+        for error in [
+            "Stream error: invalid_request_error (context_length_exceeded): Your input exceeds the context window of this model.",
+            "Anthropic API error (400 Bad Request): prompt is too long: 1478156 tokens > 1000000 maximum",
+        ] {
+            let observed = Arc::new(ObservingProvider {
+                reject_first: Some(error),
+                ..Default::default()
+            });
+            let mut session = Session::create(None, None);
+            session.use_external_store();
+            for i in 0..41 {
+                let role = if i % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                };
+                session.add_message(
+                    role.clone(),
+                    text_message(role, format!("turn {i}")).content,
+                );
+            }
+            let registry = crate::serverless_runtime::serverless_registry(observed.clone()).await;
+            let mut agent = Agent::new_with_session(observed.clone(), registry, session, None);
+            let result = execute(&mut agent, None).await.unwrap();
+            assert_eq!(result.response, "native answer");
+            let requests = observed.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].0.len() < requests[0].0.len());
+            let saved = result.context.unwrap().history;
+            assert!(saved.len() < requests[0].0.len());
+            assert!(saved.iter().any(|m| m.to_string().contains("turn 40")));
+            assert!(saved.last().unwrap().to_string().contains("native answer"));
         }
     }
 
@@ -516,14 +722,16 @@ mod tests {
         let _restore = RestoreHome(jcode_env::var_os("JCODE_HOME"));
         crate::env::set_var("JCODE_HOME", home.path());
         let root = tempfile::tempdir().unwrap();
-        let ctx = TenantContext::remote(
+        let ctx = TenantContext::hosted(
             TenantId::remote("legacy").unwrap(),
             root.path(),
             "http://127.0.0.1:1",
-            SecretString::new("grant"),
+            &jcode_serverless::auth_proxy::TenantGrantSigner::new(SecretString::new("grant")),
+            "test",
+            60,
         )
         .unwrap();
-        ctx.store
+        ctx.store()
             .write_scoped(
                 "sessions/shared.json",
                 br#"{"turns":[{"prompt":"old prompt","response":"old answer"}]}"#,
@@ -539,9 +747,15 @@ mod tests {
         restore(&ctx, "shared", &req, &mut session).unwrap();
         assert_eq!(session.messages.len(), 3);
         req.context = Some(TurnContext {
+            jarvis: None,
+            worker_owns_loop: false,
+            worker_handles_tools: false,
+            inference_binding: None,
+            feedback_enabled: false,
             submitting_client_env: None,
             route: None,
             allow_account_failover: false,
+            retry_recoverable_rate_limits: false,
             reasoning_effort: None,
             history: Vec::new(),
             system: None,
@@ -550,7 +764,7 @@ mod tests {
         restore(&ctx, "shared", &req, &mut session).unwrap();
         assert_eq!(session.messages.len(), 1);
         assert!(session.system_prompt.is_none());
-        ctx.store
+        ctx.store()
             .write_scoped("sessions/shared.json", b"corrupt")
             .unwrap();
         req.context = None;
@@ -566,7 +780,7 @@ mod tests {
             {"role":"user", "content":[{"type":"tool_result", "tool_use_id":"native-only", "content":"native-only result"}]},
             {"role":"assistant", "content":[{"type":"text", "text":"old answer"}]}
         ]);
-        ctx.store
+        ctx.store()
             .write_scoped(
                 "sessions/shared.json",
                 &serde_json::to_vec(&serde_json::json!({
@@ -578,9 +792,15 @@ mod tests {
             )
             .unwrap();
         req.context = Some(TurnContext {
+            jarvis: None,
+            worker_owns_loop: false,
+            worker_handles_tools: false,
+            inference_binding: None,
+            feedback_enabled: false,
             submitting_client_env: None,
             route: None,
             allow_account_failover: false,
+            retry_recoverable_rate_limits: false,
             reasoning_effort: None,
             history: baseline.as_array().unwrap().clone(),
             system: Some("current system".into()),

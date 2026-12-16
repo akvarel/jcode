@@ -2,7 +2,85 @@
 
 use super::*;
 
+// Older daemons append transport details, including private session URLs.
+// Match only result transport failures, not uncertain tool receipts.
+fn hosted_result_unconfirmed(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    !lower.contains("tool outcome unknown")
+        && lower
+            .split_once(crate::network_retry::HostedTurnStop::Unknown.marker())
+            .is_some_and(|(_, detail)| {
+                let detail = detail.trim_start();
+                detail.starts_with("could not verify original turn result")
+                    || detail.starts_with("turn stream interrupted")
+                    || detail.starts_with("turn stream ended without a result")
+            })
+}
+
 impl App {
+    /// Keep the actionable cause visible without dumping nested transport errors
+    /// or repeated request/configuration advice into the transcript.
+    pub(in super::super) fn compact_provider_failure(reason: &str) -> String {
+        if hosted_result_unconfirmed(reason) {
+            return "Could not confirm the hosted turn’s result. It may still be running or already finished. Check the session before resending. Jcode did not resend your prompt.".into();
+        }
+        let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+        let compact = reason.find('{').and_then(|start| {
+            let mut values = serde_json::Deserializer::from_str(&reason[start..])
+                .into_iter::<serde_json::Value>();
+            let value = match values.next()? {
+                Ok(value) => value,
+                Err(error) => {
+                    crate::logging::debug(&format!("Provider failure body is not JSON: {error}"));
+                    return None;
+                }
+            };
+            let message = value
+                .pointer("/error/message")
+                .or_else(|| value.get("message"))
+                .and_then(serde_json::Value::as_str)?;
+            Some(format!("{}{}", &reason[..start], message))
+        });
+        crate::util::truncate_str(compact.as_deref().unwrap_or(&reason), 240).to_string()
+    }
+
+    /// A terminal receipt outranks any quota or connection error in its detail.
+    /// A missing vault login also stops resubmission, without a turn receipt.
+    pub(in super::super) fn stop_hosted_resend(
+        &mut self,
+        stop: Option<crate::network_retry::HostedTurnStop>,
+        cause: &str,
+    ) {
+        use crate::network_retry::HostedTurnStop::*;
+        self.cancel_pending_provider_failover("Automatic resend stopped");
+        self.clear_pending_fallback_offer();
+        self.restore_terminal_remote_retry_input();
+        self.clear_pending_remote_retry();
+        self.stop_timed_loop();
+        self.overnight_auto_poke = None;
+        if matches!(stop, Some(RetryBudget | CommittedWork)) {
+            // End this dispatch, not the user's preference for future turns.
+            crate::tui::app::commands::clear_queued_poke_messages(self);
+        } else {
+            crate::tui::app::commands::disable_auto_poke(self);
+        }
+        let notice = match stop {
+            Some(CommittedWork) => {
+                "The turn made progress. Check completed tools before continuing. The original prompt was not resent."
+            }
+            Some(RetryBudget) => {
+                "The runtime retried the provider. Check completed tools before resending the turn."
+            }
+            // The compact error already includes the resend warning.
+            Some(Unknown) if hosted_result_unconfirmed(cause) => return,
+            Some(Unknown) => {
+                "The action may still be running or may have completed. Check the session and verify its effects before resending. Nothing was retried automatically."
+            }
+            Some(Cancelled) | None => return,
+        };
+        self.push_display_message(DisplayMessage::system(notice.to_string()));
+    }
+
     /// [`Self::offer_fallback_after_error`] with an explicitly captured resend
     /// payload, for callers whose error-cleanup already cleared the pending
     /// retry slot before the offer could be armed.
@@ -13,7 +91,8 @@ impl App {
     ) -> bool {
         // Never compete with the automatic countdown switcher. A migration
         // lease block is not a provider failure: switching model cannot help.
-        if self.pending_provider_failover.is_some()
+        if crate::network_retry::hosted_turn_stop(error).is_some()
+            || self.pending_provider_failover.is_some()
             || self.automatic_failover_stopped
             || self.pending_automatic_failover_route.is_some()
             || self.pending_automatic_failover_request_id.is_some()
@@ -40,18 +119,11 @@ impl App {
                 || failover_decision.should_mark_provider_unavailable()
                 || crate::provider::parse_failover_prompt_message(error).is_some(),
         };
-        // Antigravity reports its official ACP transport as "acp", but its
-        // account pool identity is shared with the "https" routes on the same
-        // login. Without this, a quota-exhausted Antigravity source treated its
-        // own sibling models as a different account and failed over to them.
-        let source_identity = if current_api_method == "acp"
-            && jcode_provider_core::parse_provider_hint(&current_provider)
-                == Some(jcode_provider_core::ActiveProvider::Antigravity)
-        {
-            Self::fallback_pool_identity("https")
-        } else {
-            Self::fallback_pool_identity(&current_api_method)
-        };
+        // Antigravity reports its official ACP transport as "acp"; the
+        // provider-aware identity keeps it on the `antigravity` pool member so
+        // a quota-exhausted source never treats its own sibling models as a
+        // different account and fails over to them.
+        let source_identity = Self::fallback_pool_identity(&current_api_method, &current_provider);
         if !self.is_remote
             && failover_decision.should_mark_provider_unavailable()
             && let Some((key, _)) = source_identity.as_ref()
@@ -140,7 +212,8 @@ impl App {
                     ..eligibility
                 }
                 .allowed()
-                    && Self::fallback_pool_identity(&route.api_method) != source_identity
+                    && Self::fallback_pool_identity(&route.api_method, &route.provider)
+                        != source_identity
             });
             if let Some(route) = approved {
                 let target_route =

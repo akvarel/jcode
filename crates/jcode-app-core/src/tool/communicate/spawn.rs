@@ -18,27 +18,13 @@ pub(super) async fn execute(params: &CommunicateInput, ctx: &ToolContext) -> Res
         anyhow::ensure!(prompt.is_some(), "Standalone spawn requires a prompt");
         (None, 0)
     } else {
-        let todos = crate::todo::load_todos(&ctx.session_id)?;
-        let title = derive_swarm_task_label(&label).unwrap_or_else(|| label.clone());
-        let (updated, lane_id) = crate::todo::stages::ensure_spawn_lane_with_tasks(
-            &todos,
+        let (lane_id, seeded_count) = prepare_spawn_lane(
+            &ctx.session_id,
             &label,
             params.phase,
-            &title,
             prompt.as_deref(),
-            &{
-                let mut n = todos.len() + 1;
-                while todos.iter().any(|t| t.id == format!("lane-{n}")) {
-                    n += 1;
-                }
-                format!("lane-{n}")
-            },
             params.tasks.as_deref().map_or(&[], |tasks| tasks),
-        );
-        if updated != todos {
-            crate::todo::save_todos(&ctx.session_id, &updated)?;
-        }
-        let seeded_count = crate::todo::stages::lane_todos_for_worker(&updated, &lane_id).len();
+        )?;
         (Some(lane_id), seeded_count)
     };
     let request = Request::CommSpawn {
@@ -80,4 +66,34 @@ pub(super) async fn execute(params: &CommunicateInput, ctx: &ToolContext) -> Res
         }
         Err(e) => Err(anyhow::anyhow!("Failed to spawn agent: {}", e)),
     }
+}
+
+pub(super) fn prepare_spawn_lane(
+    session_id: &str,
+    label: &str,
+    phase: Option<u32>,
+    prompt: Option<&str>,
+    tasks: &[String],
+) -> Result<(String, usize)> {
+    let write = crate::todo::TodoWrite::lock(session_id)?;
+    let todos = write.load()?;
+    let title = derive_swarm_task_label(label).unwrap_or_else(|| label.to_owned());
+    let mut n = todos.len() + 1;
+    while todos.iter().any(|t| t.id == format!("lane-{n}")) {
+        n += 1;
+    }
+    let (updated, lane_id) = crate::todo::stages::ensure_spawn_lane_with_tasks(
+        &todos,
+        label,
+        phase,
+        &title,
+        prompt,
+        &format!("lane-{n}"),
+        tasks,
+    );
+    if updated != todos {
+        write.save_lane(&updated, &lane_id)?;
+    }
+    let count = crate::todo::stages::lane_todos_for_worker(&updated, &lane_id).len();
+    Ok((lane_id, count))
 }

@@ -24,14 +24,11 @@ use serde::{Deserialize, Serialize};
 /// than loop on a gate the model is no longer making progress on.
 pub const MAX_GATE_ATTEMPTS: u8 = 5;
 
-/// Automatic incomplete-todo follow-ups allowed for one unchanged open state.
 pub const INCOMPLETE_TODO_MAX_ATTEMPTS: u8 = 10;
 
-/// Visible only for pokes that consume the unchanged-work retry budget.
-pub fn incomplete_poke_notice(count: usize, attempts_used: u8) -> String {
-    let countdown = retry_countdown(attempts_used);
+pub fn incomplete_poke_notice(count: usize) -> String {
     format!(
-        "👉 {count} incomplete todo{}. {countdown} /poke off to stop.",
+        "👉 {count} incomplete todo{}. Auto-poke continuing. /poke off to stop.",
         if count == 1 { "" } else { "s" }
     )
 }
@@ -126,9 +123,6 @@ pub struct TodoSnapshot {
     /// Assigned worker sessions confirmed to have a live turn, never the root itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub running_workers: Vec<String>,
-    /// Recent sync-wait sample measured by the runtime, when available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sync_wait: Option<crate::sync_wait::SyncWaitSample>,
 }
 
 /// A dependency blocks a todo only while the referenced task is running.
@@ -566,11 +560,7 @@ impl FollowUpPolicy {
             self.reported_plan_blocker = None;
             // Balance is judged on the whole plan, not just the actionable subset.
             let balance = crate::throughput::imbalance_nudge(&snapshot.todos);
-            let sync = snapshot
-                .sync_wait
-                .as_ref()
-                .and_then(|sample| crate::sync_wait::sync_wait_nudge(sample, balance.is_some()));
-            let notes: Vec<String> = balance.into_iter().chain(sync).collect();
+            let notes: Vec<String> = balance.into_iter().collect();
             return self.poke_incomplete(&actionable, has_execution_plan(snapshot), notes);
         }
 
@@ -806,7 +796,11 @@ impl FollowUpPolicy {
         Decision::send(
             FollowUpKind::IncompleteTodos,
             message,
-            incomplete_poke_notice(count, self.incomplete_budget.attempts),
+            format!(
+                "{} {}",
+                incomplete_poke_notice(count),
+                self.incomplete_budget.countdown()
+            ),
         )
     }
 }

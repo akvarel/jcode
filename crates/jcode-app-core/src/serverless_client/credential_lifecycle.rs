@@ -4,6 +4,47 @@ use super::*;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+/// Upload this machine's current signed-in accounts as the tenant's vault
+/// snapshot, the same exchange `jcode --serverless` performs at launch.
+pub(super) async fn reupload_local_vault(
+    gateway_url: &str,
+    provider: &str,
+    repair: Option<(&jcode_serverless::gateway::TurnContext, &str)>,
+) -> Result<()> {
+    let account_token = crate::subscription_catalog::configured_api_key()
+        .context("Local account sign-in required to re-upload credentials")?;
+    if let Some((_, grant)) = repair {
+        // Do not replace another tenant's credentials if the user switched
+        // Jcode logins after starting this session. Verify without importing,
+        // then use the very same account token for the actual exchange.
+        let (tenant, _) = grant.split_once(':').context("Invalid serverless grant")?;
+        let check = exchange_grant(gateway_url, &account_token, provider, HashMap::new()).await?;
+        anyhow::ensure!(
+            check.provider == provider && !tenant.is_empty() && tenant == check.tenant_id,
+            "Serverless account changed. Reconnect before syncing logins."
+        );
+    }
+    refresh_local_oauth_accounts().await;
+    let (creds, vault_keys, api_slots) = collect_local_byok_upload();
+    anyhow::ensure!(!creds.is_empty(), "{NO_LOCAL_PROVIDER_ACCOUNT}");
+    let routing = routing_manifest::collect(&creds, &vault_keys, &api_slots);
+    if let Some((context, _)) = repair {
+        let present = match context.route.as_ref() {
+            Some(route) => {
+                crate::serverless_runtime::snapshot_contains_route(provider, route, &routing)
+            }
+            None => creds.contains_key(provider),
+        };
+        anyhow::ensure!(
+            present,
+            "{MISSING_VAULT_ACCOUNT} Your message was received, but that login is unavailable locally. Use /login or choose another account with /model before sending again."
+        );
+    }
+    exchange_grant_with_routing(gateway_url, &account_token, provider, creds, Some(routing))
+        .await?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(super) struct GrantLifecycle {
     gateway_url: String,
@@ -16,6 +57,19 @@ struct CurrentGrant {
     token: String,
     expires_at: u64,
     retry_after: u64,
+    renewal_failed_offline: bool,
+}
+
+impl CurrentGrant {
+    fn fallback(&self) -> Result<String> {
+        if self.expires_at > now_unix_s() {
+            return Ok(self.token.clone());
+        }
+        if self.renewal_failed_offline {
+            anyhow::bail!("Serverless grant renewal unavailable: connection error");
+        }
+        anyhow::bail!("Serverless grant renewal unavailable")
+    }
 }
 
 fn expiry(token: &str) -> Option<u64> {
@@ -41,6 +95,7 @@ impl GrantLifecycle {
                 token: initial_grant,
                 expires_at,
                 retry_after: 0,
+                renewal_failed_offline: false,
             })),
         }
     }
@@ -64,7 +119,7 @@ impl GrantLifecycle {
 
     async fn grant_with<F, Fut>(&self, renew: F) -> Result<String>
     where
-        F: FnOnce() -> Fut,
+        F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<GrantExchange>>,
     {
         let mut current = self.current.lock().await;
@@ -73,21 +128,37 @@ impl GrantLifecycle {
             return Ok(current.token.clone());
         }
         if current.retry_after > now {
-            anyhow::ensure!(
-                current.expires_at > now,
-                "Serverless grant renewal unavailable"
-            );
-            return Ok(current.token.clone());
+            return current.fallback();
         }
-        let refreshed = match renew().await {
+        // Retry only connection failures, before any turn is submitted. A
+        // network wake-up can outlast a single DNS lookup. Keep the lock so
+        // concurrent callers share the recovery attempt.
+        let mut result = renew().await;
+        for delay in [1, 2, 4] {
+            if current.expires_at > now_unix_s()
+                || !matches!(&result, Err(e) if e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() && !e.is_timeout()))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            result = renew().await;
+        }
+        let refreshed = match result {
             Ok(value) => value,
-            Err(_) => {
-                current.retry_after = now_unix_s().saturating_add(10);
-                anyhow::ensure!(
-                    current.expires_at > now_unix_s(),
-                    "Serverless grant renewal unavailable"
-                );
-                return Ok(current.token.clone());
+            Err(error) => {
+                // Keep only the transport classification during cooldown. Exchange
+                // context and HTTP error bodies can include URLs or credentials.
+                current.renewal_failed_offline = error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| e.is_connect() || e.is_timeout());
+                // Do not suppress the next turn retry (3s) after expiry.
+                let now = now_unix_s();
+                current.retry_after = if current.expires_at > now {
+                    current.expires_at.min(now.saturating_add(10))
+                } else {
+                    now.saturating_add(2)
+                };
+                return current.fallback();
             }
         };
         // Never silently attach an existing session to a different local login.
@@ -103,6 +174,7 @@ impl GrantLifecycle {
         current.token = refreshed.grant;
         current.expires_at = expires_at;
         current.retry_after = 0;
+        current.renewal_failed_offline = false;
         Ok(current.token.clone())
     }
 }
@@ -325,6 +397,66 @@ mod tests {
         assert_eq!(metadata["openai"]["id_token"], "selected-id");
     }
     #[tokio::test]
+    async fn expired_grant_recovers_from_connect_failure() {
+        let lifecycle = GrantLifecycle::new(
+            "unused".into(),
+            "tenant:openai:1.signature".into(),
+            "openai".into(),
+            "tenant".into(),
+        );
+        let attempts = AtomicUsize::new(0);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let token = lifecycle
+            .grant_with(|| async {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    client
+                        .get("http://127.0.0.1:0")
+                        .send()
+                        .await
+                        .context("connect")?;
+                }
+                Ok(exchange("tenant"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(expiry(&token).unwrap() > now_unix_s());
+    }
+
+    #[tokio::test]
+    async fn expired_offline_failure_remains_recoverable_during_cooldown() {
+        let lifecycle = GrantLifecycle::new(
+            "unused".into(),
+            "tenant:openai:1.signature".into(),
+            "openai".into(),
+            "tenant".into(),
+        );
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let error = lifecycle
+            .grant_with(|| async {
+                client
+                    .get("http://127.0.0.1:0/?token=canary")
+                    .send()
+                    .await
+                    .context("private canary")?;
+                unreachable!()
+            })
+            .await
+            .unwrap_err();
+        let cooldown = lifecycle
+            .grant_with(|| async { panic!("must back off") })
+            .await
+            .unwrap_err();
+        for err in [error, cooldown] {
+            assert!(crate::network_retry::classify_network_interruption(err.as_ref()).is_some());
+            assert_eq!(
+                format!("{err:#}"),
+                "Serverless grant renewal unavailable: connection error"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn expired_failure_never_returns_stale_grant() {
         let lifecycle = GrantLifecycle::new(
             "unused".into(),
@@ -333,16 +465,19 @@ mod tests {
             "tenant".into(),
         );
         let error = lifecycle
-            .grant_with(|| async { anyhow::bail!("private token canary") })
+            .grant_with(|| async {
+                anyhow::bail!("auth exchange failed (401): connection error canary")
+            })
             .await
             .unwrap_err();
-        assert!(!error.to_string().contains("canary"));
-        assert!(
-            lifecycle
-                .grant_with(|| async { panic!("must back off") })
-                .await
-                .is_err()
-        );
+        let cooldown = lifecycle
+            .grant_with(|| async { panic!("must back off") })
+            .await
+            .unwrap_err();
+        for err in [error, cooldown] {
+            assert!(crate::network_retry::classify_network_interruption(err.as_ref()).is_none());
+            assert_eq!(format!("{err:#}"), "Serverless grant renewal unavailable");
+        }
     }
 
     #[tokio::test]
