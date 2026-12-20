@@ -3418,50 +3418,6 @@ impl BridgeState {
         ))]
     }
 
-    /// The last `limit` messages of a session, read from its stored record.
-    ///
-    /// Content blocks are flattened to their text, which is what a preview
-    /// wants: a reader glancing at another session needs the words, not the
-    /// tool-call structure around them.
-    fn stored_tail(session_id: &str, limit: usize) -> Vec<HistoryMessage> {
-        let Some(path) = Self::session_record_path(session_id) else {
-            return vec![];
-        };
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return vec![];
-        };
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
-            return vec![];
-        };
-        let Some(messages) = value["messages"].as_array() else {
-            return vec![];
-        };
-        messages
-            .iter()
-            .rev()
-            .filter_map(|message| {
-                let role = message["role"].as_str()?;
-                // Only the conversation: a preview of tool traffic would be
-                // noise where the point is to recognise which conversation
-                // this is.
-                if role != "user" && role != "assistant" {
-                    return None;
-                }
-                let content = content::flatten(&message["content"]);
-                (!content.trim().is_empty()).then(|| HistoryMessage {
-                    response_stats: None,
-                    role: role.to_string(),
-                    content,
-                    tool: None,
-                })
-            })
-            .take(limit)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect()
-    }
-
     /// Record the session set the daemon reported, plus any working
     /// directory it mentioned. Kept separate so both the attach probe and an
     /// explicit history request feed the same list.
