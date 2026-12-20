@@ -20,6 +20,42 @@ pub(super) fn update_usage(state: &mut SseStreamState, usage: UsageInfo) {
         }
         state.service_tier = Some(tier);
     }
+    if let Some(speed) = usage
+        .speed
+        .filter(|speed| matches!(speed.as_str(), "standard" | "fast"))
+    {
+        state.speed = Some(speed);
+    }
+    if let Some(creation) = usage.cache_creation {
+        state.cache_creation_5m = creation
+            .ephemeral_5m_input_tokens
+            .or(state.cache_creation_5m);
+        state.cache_creation_1h = creation
+            .ephemeral_1h_input_tokens
+            .or(state.cache_creation_1h);
+    }
+}
+
+fn write_ttls(state: &SseStreamState) -> Option<jcode_message_types::CacheWriteTtls> {
+    (state.cache_creation_5m.is_some() || state.cache_creation_1h.is_some()).then(|| {
+        jcode_message_types::CacheWriteTtls {
+            five_minutes: state.cache_creation_5m.unwrap_or(0),
+            one_hour: state.cache_creation_1h.unwrap_or(0),
+        }
+    })
+}
+
+fn creation_tokens(state: &SseStreamState) -> Option<u64> {
+    state.cache_creation_input_tokens.or_else(|| {
+        let ttls = write_ttls(state)?;
+        ttls.five_minutes.checked_add(ttls.one_hour)
+    })
+}
+
+pub(super) async fn send_final_usage(
+    tx: &mpsc::Sender<Result<StreamEvent>>,
+    state: &SseStreamState,
+) {
     if let Some(speed) = &state.speed
         && tx
             .send(Ok(StreamEvent::ServiceTier {
