@@ -168,6 +168,54 @@ async fn removing_server_session_clears_active_pid_marker() {
     );
 }
 
+#[tokio::test]
+async fn removing_server_session_preserves_successor_daemon_presence() {
+    let _guard = crate::storage::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home_guard = ScopedEnvVar::set("JCODE_HOME", home.path());
+    let agent = test_agent(Arc::new(StreamingMockProvider::default())).await;
+    let id = agent.lock().await.session_id().to_owned();
+    let sessions = Arc::new(crate::server::session_manager::SessionManager::from_agents(
+        HashMap::from([(id.clone(), agent)]),
+    ));
+    crate::storage::register_active_pid(&id, std::process::id() + 1);
+    assert!(remove_session_entry(&sessions, &id).await.is_some());
+    assert!(super::another_daemon_owns_session(&id));
+}
+
+#[test]
+fn private_server_retention_uses_a_smaller_debounced_budget() {
+    let _lock = crate::storage::lock_test_env();
+    let _threshold = jcode_env::EnvVarGuard::remove("JCODE_HEAP_RETENTION_TRIM_MB");
+    let private = super::heap_retention_policy(true).unwrap();
+    assert_eq!(private.threshold_bytes, 8 * 1024 * 1024);
+    assert_eq!(private.check_interval, Duration::from_secs(20));
+    assert_eq!(private.debounce, Duration::from_secs(15));
+
+    let shared = super::heap_retention_policy(false).unwrap();
+    assert_eq!(
+        shared.threshold_bytes,
+        crate::process_memory::DEFAULT_RETENTION_TRIM_THRESHOLD_BYTES
+    );
+    assert_eq!(shared.check_interval, Duration::from_secs(120));
+    assert_eq!(shared.debounce, Duration::from_secs(60));
+}
+
+#[test]
+fn private_server_retention_honors_explicit_thresholds_and_opt_out() {
+    let _lock = crate::storage::lock_test_env();
+    for temporary in [true, false] {
+        for mb in [2, 64, 128] {
+            let _threshold =
+                jcode_env::EnvVarGuard::set("JCODE_HEAP_RETENTION_TRIM_MB", mb.to_string());
+            let policy = super::heap_retention_policy(temporary).unwrap();
+            assert_eq!(policy.threshold_bytes, mb * 1024 * 1024);
+        }
+        let _disabled = jcode_env::EnvVarGuard::set("JCODE_HEAP_RETENTION_TRIM_MB", "0");
+        assert!(super::heap_retention_policy(temporary).is_none());
+    }
+}
+
 #[test]
 fn configured_server_name_normalizes_operator_labels() {
     assert_eq!(
@@ -907,6 +955,16 @@ async fn wake_turn_tracks_member_status_and_emits_terminal_done() {
     .expect("wake turn should emit a terminal event promptly");
     assert!(saw_done, "wake turn must emit Done to attached clients");
     assert!(
+        agent.lock().await.messages().iter().any(|message| {
+            message.has_context_display_role()
+                && message.content.iter().any(|block| {
+                    matches!(block, crate::message::ContentBlock::Text { text, .. }
+                if text.contains("DM from coordinator: please respond"))
+                })
+        }),
+        "a server wake must remain a notice, not a user prompt"
+    );
+    assert!(
         observed_running,
         "member status should be running while the wake turn streams"
     );
@@ -1099,59 +1157,8 @@ fn background_completion_acknowledges_only_delivered_notifications() {
     });
 }
 
-#[tokio::test]
-async fn background_task_progress_notifies_attached_clients() {
-    let provider: Arc<dyn Provider> = Arc::new(StreamingMockProvider::default());
-    let agent = test_agent(provider).await;
-    let session_id = agent.lock().await.session_id().to_string();
-    let (member_event_tx, mut member_event_rx) = mpsc::unbounded_channel();
-    let swarm_members = Arc::new(RwLock::new(HashMap::from([(
-        session_id.clone(),
-        attached_swarm_member(&session_id, member_event_tx),
-    )])));
-    let task = BackgroundTaskProgressEvent {
-        task_id: "bgprogress".to_string(),
-        tool_name: "bash".to_string(),
-        display_name: None,
-        session_id: session_id.clone(),
-        progress: BackgroundTaskProgress {
-            kind: BackgroundTaskProgressKind::Determinate,
-            percent: Some(42.0),
-            message: Some("Running tests".to_string()),
-            current: Some(21),
-            total: Some(50),
-            unit: Some("tests".to_string()),
-            eta_seconds: None,
-            updated_at: chrono::Utc::now().to_rfc3339(),
-            source: BackgroundTaskProgressSource::Reported,
-        },
-    };
-
-    super::dispatch_background_task_progress(&task, &swarm_members).await;
-
-    let notification = timeout(Duration::from_secs(2), member_event_rx.recv())
-        .await
-        .expect("background task progress notification should arrive promptly")
-        .expect("member stream should stay open");
-    match notification {
-        ServerEvent::Notification {
-            notification_type,
-            message,
-            ..
-        } => {
-            match notification_type {
-                NotificationType::Message { scope, channel, .. } => {
-                    assert_eq!(scope.as_deref(), Some("background_task"));
-                    assert!(channel.is_none());
-                }
-                other => panic!("unexpected notification type: {other:?}"),
-            }
-            assert!(message.contains("**Background task progress** `bgprogress`"));
-            assert!(message.contains("42%"), "message was: {message}");
-        }
-        other => panic!("expected notification, got {other:?}"),
-    }
-}
+#[path = "background_progress_tests.rs"]
+mod background_progress_tests;
 
 #[path = "startup_recovery_tests.rs"]
 mod startup_recovery;

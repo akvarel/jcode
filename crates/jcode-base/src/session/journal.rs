@@ -37,6 +37,8 @@ pub(super) struct SessionJournalMeta {
     pub(super) route_api_method_present: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) allow_account_failover: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) allow_model_fallback: bool,
     pub(super) model: Option<String>,
     #[serde(default)]
     pub(super) reasoning_effort: Option<String>,
@@ -88,6 +90,7 @@ pub(super) enum PersistVectorMode {
 #[derive(Debug, Clone, Default)]
 pub(super) struct SessionPersistState {
     pub(super) snapshot_exists: bool,
+    pub(super) relay_version: Option<super::prewarm::Fingerprint>,
     pub(super) messages_len: usize,
     pub(super) env_snapshots_len: usize,
     pub(super) memory_injections_len: usize,
@@ -115,6 +118,7 @@ pub(super) fn metadata_requires_snapshot(
         || prev.provider_key != current.provider_key
         || prev.route_api_method != current.route_api_method
         || prev.allow_account_failover != current.allow_account_failover
+        || prev.allow_model_fallback != current.allow_model_fallback
         || prev.reasoning_effort != current.reasoning_effort
         || prev.context_cap != current.context_cap
         || prev.subagent_model != current.subagent_model

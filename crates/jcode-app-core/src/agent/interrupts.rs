@@ -85,14 +85,16 @@ fn soft_interrupt_session_display_role(source: SoftInterruptSource) -> Option<St
     }
 }
 
-fn soft_interrupt_protocol_display_role(source: SoftInterruptSource) -> Option<String> {
-    match source {
-        SoftInterruptSource::User => None,
-        SoftInterruptSource::JarvisUser => Some("jarvis_user".to_string()),
-        SoftInterruptSource::System => Some("system".to_string()),
-        SoftInterruptSource::BackgroundTask => Some("background_task".to_string()),
-        SoftInterruptSource::FileActivity => Some("file_activity".to_string()),
-    }
+fn soft_interrupt_protocol_display_role(role: Option<StoredDisplayRole>) -> Option<String> {
+    role.map(|role| {
+        match role {
+            StoredDisplayRole::JarvisUser => "jarvis_user",
+            StoredDisplayRole::System => "system",
+            StoredDisplayRole::BackgroundTask => "background_task",
+            StoredDisplayRole::FileActivity => "file_activity",
+        }
+        .to_owned()
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -355,12 +357,7 @@ impl Agent {
             "features": {
                 "memory_enabled": self.memory_enabled,
             },
-            "token_usage": {
-                "input": self.last_usage.input_tokens,
-                "output": self.last_usage.output_tokens,
-                "cache_read": self.last_usage.cache_read_input_tokens,
-                "cache_write": self.last_usage.cache_creation_input_tokens,
-            },
+            "token_usage": self.last_usage.debug_json(),
         })
     }
 
@@ -394,12 +391,7 @@ impl Agent {
                 "disabled_tools_count": self.disabled_tools.len(),
                 "tool_call_ids": self.tool_call_ids.len(),
                 "tool_result_ids": self.tool_result_ids.len(),
-                "last_usage": {
-                    "input": self.last_usage.input_tokens,
-                    "output": self.last_usage.output_tokens,
-                    "cache_read": self.last_usage.cache_read_input_tokens,
-                    "cache_write": self.last_usage.cache_creation_input_tokens,
-                },
+                "last_usage": self.last_usage.debug_json(),
             }
         })
     }
@@ -497,6 +489,12 @@ impl Agent {
                     cache_control: None,
                 });
             }
+            if matches!(
+                source,
+                SoftInterruptSource::User | SoftInterruptSource::JarvisUser
+            ) {
+                agent.auto_poke_guard = Default::default();
+            }
             agent.add_message_with_display_role(
                 Role::User,
                 blocks,
@@ -578,11 +576,31 @@ impl Agent {
         Ok(NoToolCallOutcome::Break)
     }
 
+    /// Both delivery confirmation and persistence must agree on provenance.
+    /// Only legacy events without a caller id need content-based recovery.
+    pub(crate) fn relayed_display_role(
+        content: &str,
+        display_role: Option<&str>,
+        client_ids: &[String],
+    ) -> Option<StoredDisplayRole> {
+        match display_role {
+            Some("user") => None,
+            Some("jarvis_user") => Some(StoredDisplayRole::JarvisUser),
+            Some("file_activity") => Some(StoredDisplayRole::FileActivity),
+            Some("background_task") => Some(StoredDisplayRole::BackgroundTask),
+            // Unknown future notice types must not acknowledge user input.
+            Some(_) => Some(StoredDisplayRole::System),
+            None if client_ids.is_empty() => crate::message::legacy_display_role(content),
+            None => None,
+        }
+    }
+
     /// Record a message a remote agent loop injected mid-turn, as if the
     /// local loop had injected it, and return the client notification.
     pub(super) fn record_relayed_soft_interrupt(
         &mut self,
         content: String,
+        display_role: Option<String>,
         client_ids: Vec<String>,
     ) -> ServerEvent {
         logging::info(&format!(
@@ -591,26 +609,22 @@ impl Agent {
             content.len(),
             client_ids.len()
         ));
-        // Gateway interleaves do not carry display roles. Keep this synthetic
-        // notice out of user prompt history, even on clients without a renderer.
-        let source =
-            if client_ids.is_empty() && content == crate::todo::SWARM_PARALLELISM_NUDGE_MESSAGE {
-                SoftInterruptSource::System
-            } else {
-                SoftInterruptSource::User
-            };
+        let role = Self::relayed_display_role(&content, display_role.as_deref(), &client_ids);
+        if matches!(role, None | Some(StoredDisplayRole::JarvisUser)) {
+            self.auto_poke_guard = Default::default();
+        }
         self.add_message_with_display_role(
             Role::User,
             vec![ContentBlock::Text {
                 text: content.clone(),
                 cache_control: None,
             }],
-            soft_interrupt_session_display_role(source),
+            role,
         );
         self.persist_session_best_effort("relayed soft interrupt");
         ServerEvent::SoftInterruptInjected {
             content,
-            display_role: soft_interrupt_protocol_display_role(source),
+            display_role: soft_interrupt_protocol_display_role(role),
             point: "remote".to_string(),
             tools_skipped: None,
             client_ids,
@@ -714,7 +728,9 @@ impl Agent {
             .enumerate()
             .map(|(idx, interrupt)| ServerEvent::SoftInterruptInjected {
                 content: interrupt.content,
-                display_role: soft_interrupt_protocol_display_role(interrupt.source),
+                display_role: soft_interrupt_protocol_display_role(
+                    soft_interrupt_session_display_role(interrupt.source),
+                ),
                 point: point.to_string(),
                 tools_skipped: if idx == 0 { tools_skipped } else { None },
                 client_ids: interrupt.client_ids,

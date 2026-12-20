@@ -1,10 +1,11 @@
 use super::*;
+use crate::compaction::LocalCompactionReason;
 
 impl Agent {
     pub(crate) async fn gateway_continuation_history(&mut self) -> Vec<Message> {
         let compaction = self.registry.compaction();
         let mut manager = compaction.write().await;
-        manager.messages_for_api_with(self.session.provider_messages())
+        manager.messages_for_continuation_with(self.session.provider_messages())
     }
 
     /// Flush an idle session before optional process replacement. Never abandon
@@ -62,17 +63,21 @@ impl Agent {
     // the same thresholds, but build a synchronous local checkpoint instead.
     pub(super) fn preflight_relay_context(&mut self) {
         let compaction = self.registry.compaction();
-        let due = {
+        let reason = {
             let Ok(manager) = compaction.try_read() else {
                 return;
             };
             let history = self.session.provider_messages();
-            manager.should_compact_with(history)
-                || manager.hard_context_usage_with(history) >= crate::compaction::CRITICAL_THRESHOLD
+            if manager.hard_context_usage_with(history) >= crate::compaction::CRITICAL_THRESHOLD {
+                LocalCompactionReason::Critical
+            } else if manager.should_compact_with(history) {
+                LocalCompactionReason::Threshold
+            } else {
+                return;
+            }
         };
-        if due {
-            self.checkpoint_relay("threshold");
-        }
+        let (notice, _) = self.checkpoint_relay(reason);
+        logging::info(&format!("Serverless checkpoint (threshold): {notice}"));
     }
 
     // The gateway may have executed tools before rejecting the next inference.
@@ -82,36 +87,36 @@ impl Agent {
             && crate::network_retry::hosted_turn_stop(message).is_none()
             && Self::is_context_limit_error(message)
         {
-            self.checkpoint_relay("context rejection");
+            let (notice, _) = self.checkpoint_relay(LocalCompactionReason::ContextOverflow);
+            logging::info(&format!(
+                "Serverless checkpoint (context rejection): {notice}"
+            ));
         }
     }
 
-    fn checkpoint_relay(&mut self, reason: &str) {
-        let (notice, _) = self.request_manual_compaction();
-        logging::info(&format!("Serverless checkpoint ({reason}): {notice}"));
+    // A summary request through this relay would start another real agent turn.
+    fn checkpoint_relay(&mut self, reason: LocalCompactionReason) -> (String, bool) {
+        let compaction = self.registry.compaction();
+        let Ok(mut manager) = compaction.try_write() else {
+            return ("Compaction is busy. Try again shortly.".into(), false);
+        };
+        let dropped = match manager.compact_locally_with(self.session.provider_messages(), reason) {
+            Ok(count) => count,
+            Err(reason) => return (format!("Cannot compact: {reason}"), false),
+        };
+        self.sync_session_compaction_state_from_manager(&manager);
+        drop(manager);
+        self.note_compaction_applied();
+        self.persist_session_best_effort("serverless checkpoint");
+        (
+            format!("Compacted {dropped} earlier messages locally. Full transcript retained."),
+            true,
+        )
     }
 
     pub fn request_manual_compaction(&mut self) -> (String, bool) {
         if self.provider.name() == "serverless" {
-            // A summary request through this relay would start another real
-            // agent turn. Use a local checkpoint instead, including when the
-            // deployed gateway is too old to recover from overflow itself.
-            let compaction = self.registry.compaction();
-            let Ok(mut manager) = compaction.try_write() else {
-                return ("Compaction is busy. Try again shortly.".into(), false);
-            };
-            let dropped = match manager.hard_compact_with(self.session.provider_messages()) {
-                Ok(count) => count,
-                Err(reason) => return (format!("Cannot compact: {reason}"), false),
-            };
-            self.sync_session_compaction_state_from_manager(&manager);
-            drop(manager);
-            self.note_compaction_applied();
-            self.persist_session_best_effort("manual serverless compaction");
-            return (
-                format!("Compacted {dropped} earlier messages locally. Full transcript retained."),
-                true,
-            );
+            return self.checkpoint_relay(LocalCompactionReason::Manual);
         }
         if !self.provider.supports_compaction() {
             return (
@@ -423,39 +428,14 @@ impl Agent {
         true
     }
 
-    pub(super) fn effective_context_tokens_from_usage(
-        &self,
-        input_tokens: u64,
-        cache_read_input_tokens: Option<u64>,
-        cache_creation_input_tokens: Option<u64>,
-    ) -> u64 {
-        // Shared heuristic (jcode-compaction-core): keeps the compaction
-        // manager's observed-token feed consistent with the client-side
-        // context display.
-        crate::compaction::effective_context_tokens_from_usage(
-            self.provider.name(),
-            input_tokens,
-            cache_read_input_tokens,
-            cache_creation_input_tokens,
-        )
-    }
-
-    pub(super) fn update_compaction_usage_from_stream(
-        &mut self,
-        input_tokens: u64,
-        cache_read_input_tokens: Option<u64>,
-        cache_creation_input_tokens: Option<u64>,
-    ) {
-        if input_tokens == 0
+    /// The caller resolves the context with the same transport convention
+    /// used by token reports, before the active route can change.
+    pub(super) fn update_compaction_usage_from_stream(&mut self, observed: u64) {
+        if observed == 0
             || (!self.provider.uses_jcode_compaction() && self.provider.name() != "serverless")
         {
             return;
         }
-        let observed = self.effective_context_tokens_from_usage(
-            input_tokens,
-            cache_read_input_tokens,
-            cache_creation_input_tokens,
-        );
         let compaction = self.registry.compaction();
         if let Ok(mut manager) = compaction.try_write() {
             manager.update_observed_input_tokens(observed);

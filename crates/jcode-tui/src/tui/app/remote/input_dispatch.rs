@@ -122,17 +122,16 @@ pub(in crate::tui::app) async fn begin_remote_send_with_origin(
         app.cloud_recovery_auto_pending = false;
     }
     app.current_message_id = Some(msg_id);
+    app.expire_local_resume_offer();
     app.deferred_stream_done_id = None;
     app.is_processing = true;
     app.status = ProcessingStatus::Sending;
     app.status_detail = None;
     app.processing_started = Some(Instant::now());
-    if !content.is_empty() {
-        if is_system {
-            app.visible_turn_started.get_or_insert_with(Instant::now);
-        } else {
-            app.visible_turn_started = Some(Instant::now());
-        }
+    if !is_system {
+        app.start_visible_turn();
+    } else if !content.is_empty() {
+        app.visible_turn_started.get_or_insert_with(Instant::now);
     }
     app.last_stream_activity = Some(Instant::now());
     app.remote_resume_activity = None;
@@ -248,6 +247,23 @@ pub(in crate::tui::app) async fn submit_prepared_remote_input(
         ));
         app.pending_prompt_before_history = Some(prepared);
         app.set_status_notice("Loading session...");
+        return Ok(());
+    }
+
+    // Enter can run outside the follow-up loop while an older hosted daemon
+    // still rejects messages. Keep its already-staged prompt and any newer
+    // composer separate rather than silently replacing one with the other.
+    if app.remote_server_has_update == Some(true)
+        && let Some(delay) = hosted_reload_delay(app, remote)
+    {
+        app.remote_queue_retry_not_before = Some(Instant::now() + delay);
+        if app.pending_prompt_before_history.is_some() || app.has_queued_followups() {
+            restore_prepared_remote_input(app, prepared);
+            app.set_status_notice("Server is reloading. Kept the new message as a draft");
+        } else {
+            app.pending_prompt_before_history = Some(prepared);
+            app.set_status_notice("Prompt queued until server reload finishes");
+        }
         return Ok(());
     }
 
@@ -536,6 +552,9 @@ fn queue_transcript_input(app: &mut App) {
 }
 
 fn submit_transcript_input(app: &mut App) {
+    if app.intercept_login_or_chat_key() {
+        return;
+    }
     // An armed new-session prompt takes precedence over steering or queueing.
     if input::route_prompt_to_new_session_local(app) {
         return;
@@ -554,6 +573,9 @@ async fn submit_remote_transcript_input(
     app: &mut App,
     remote: &mut RemoteConnection,
 ) -> Result<()> {
+    if app.intercept_login_or_chat_key() {
+        return Ok(());
+    }
     input::promote_dropped_images(app);
     if let Some(reason) = remote.video_send_error(&app.pending_images) {
         app.push_display_message(DisplayMessage::error(reason));
@@ -629,12 +651,13 @@ pub(super) async fn submit_remote_input_shell(
     }
 
     let request_id = remote.send_input_shell(command.clone()).await?;
+    app.note_client_action(crate::serverless::gateway::client_view::Action::Shell);
     app.current_message_id = Some(request_id);
     app.is_processing = true;
     app.status = ProcessingStatus::Sending;
     app.status_detail = None;
     app.processing_started = Some(Instant::now());
-    app.visible_turn_started = Some(Instant::now());
+    app.start_visible_turn();
     app.last_stream_activity = Some(Instant::now());
     app.remote_resume_activity = None;
     app.reset_streaming_tps();

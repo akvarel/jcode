@@ -20,48 +20,6 @@ pub(super) fn canonical_request_fields(request: &Value) -> [(&'static str, &Valu
 }
 
 impl OpenAIProvider {
-    // Only Persistent can use a client budget. Codex sends disabled and a
-    // compacted API switch sends max. Explicit Max must not get a deadline.
-    pub(super) fn apply_client_budget(
-        request: &mut Value,
-        messages: &[ChatMessage],
-        requested: Option<&str>,
-    ) {
-        if requested != Some("persistent")
-            || messages.is_empty()
-            || !matches!(
-                request["reasoning"]["effort"].as_str(),
-                Some("disabled" | "max")
-            )
-        {
-            return;
-        }
-        // A tool result is a user-role message, not a new turn.
-        let start = messages
-            .iter()
-            .rev()
-            .find(|m| {
-                m.role == jcode_message_types::Role::User
-                    && !m
-                        .content
-                        .iter()
-                        .any(|b| matches!(b, jcode_message_types::ContentBlock::ToolResult { .. }))
-            })
-            .and_then(|m| m.timestamp)
-            .unwrap_or_else(chrono::Utc::now);
-        let deadline = start + chrono::Duration::hours(24);
-        let Some(input) = request.get_mut("input").and_then(Value::as_array_mut) else {
-            return;
-        };
-        let pos = input
-            .iter()
-            .rposition(|item| item["role"] == "user")
-            .unwrap_or(0);
-        input.insert(pos, serde_json::json!({"role":"developer", "content":format!(
-            "<persistent_mode>\nKeep working on the requested task until complete. Verify the result and follow through on useful in-scope next steps. Respect user boundaries. The task deadline is {}. Use the clock if available to check time. Finish promptly once done, without waiting out the budget.\n</persistent_mode>", deadline.to_rfc3339()
-        )}));
-    }
-
     /// Shared request settings keep speculative warmup and foreground generation
     /// identical even when reasoning, tools, cache policy, or service tier change.
     pub(super) async fn response_request(
@@ -69,10 +27,10 @@ impl OpenAIProvider {
         messages: &[ChatMessage],
         tools: &[ToolDefinition],
         system: &str,
-    ) -> Value {
+    ) -> (Value, Option<persistent_reasoning::Fallback>) {
         let model_id = self.model_id().await;
         let is_chatgpt_mode = Self::is_chatgpt_mode(&*self.credentials.read().await);
-        self.response_request_for_model(&model_id, messages, tools, system, is_chatgpt_mode)
+        self.prepare_response_request(&model_id, messages, tools, system, is_chatgpt_mode)
     }
 
     pub(super) fn response_request_for_model(
@@ -83,6 +41,18 @@ impl OpenAIProvider {
         system: &str,
         is_chatgpt_mode: bool,
     ) -> Value {
+        self.prepare_response_request(model_id, messages, tools, system, is_chatgpt_mode)
+            .0
+    }
+
+    pub(super) fn prepare_response_request(
+        &self,
+        model_id: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        system: &str,
+        is_chatgpt_mode: bool,
+    ) -> (Value, Option<persistent_reasoning::Fallback>) {
         let hosted_tools =
             native_web_search::hosted_tools_for_request(model_id, is_chatgpt_mode, tools);
         let reasoning_effort = self.effective_effort_for_model(model_id);
@@ -102,7 +72,7 @@ impl OpenAIProvider {
         let service_tier = self.effective_service_tier(model_id);
         let native_compaction_threshold =
             self.native_compaction_threshold_for_context_window(self.context_window());
-        let mut request = Self::build_response_request(
+        let request = Self::build_response_request(
             model_id,
             system.to_string(),
             input,
@@ -115,8 +85,12 @@ impl OpenAIProvider {
             self.prompt_cache_retention.as_deref(),
             native_compaction_threshold,
         );
-        Self::apply_client_budget(&mut request, messages, api_reasoning_effort.as_deref());
-        request
+        persistent_reasoning::finish_request(
+            request,
+            messages,
+            &api_tools,
+            api_reasoning_effort.as_deref(),
+        )
     }
 
     pub(super) fn response_input(

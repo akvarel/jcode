@@ -23,6 +23,9 @@ mod elapsed_review;
 mod model;
 mod orchestration_watchdog;
 mod ownership;
+mod preview;
+#[cfg(test)]
+mod preview_tests;
 mod progress;
 mod scoped;
 #[path = "background/stall_watchdog.rs"]
@@ -262,11 +265,7 @@ impl BackgroundTaskManager {
 
         Self::write_status_file(status_path, &status).await;
 
-        let output_preview = if output.len() > 500 {
-            format!("{}...", crate::util::truncate_str(&output, 500))
-        } else {
-            output
-        };
+        let output_preview = status.completion_preview(output);
         self.publish_completion_once(BackgroundTaskCompleted {
             task_id: status.task_id.clone(),
             tool_name: status.tool_name.clone(),
@@ -510,16 +509,10 @@ impl BackgroundTaskManager {
             tasks_for_prune.write().await.remove(&task_id_clone);
 
             // Read output preview for notification
-            let output_preview = tokio::fs::read_to_string(&output_path_clone)
+            let output = tokio::fs::read_to_string(&output_path_clone)
                 .await
-                .map(|s| {
-                    if s.len() > 500 {
-                        format!("{}...", crate::util::truncate_str(&s, 500))
-                    } else {
-                        s
-                    }
-                })
                 .unwrap_or_default();
+            let output_preview = final_status.completion_preview(output);
 
             // Publish completion event to the bus
             manager.publish_completion_once(BackgroundTaskCompleted {
@@ -751,11 +744,7 @@ impl BackgroundTaskManager {
             }
             tasks_for_prune.write().await.remove(&task_id_clone);
 
-            let output_preview = if output_text.len() > 500 {
-                format!("{}...", crate::util::truncate_str(&output_text, 500))
-            } else {
-                output_text
-            };
+            let output_preview = final_status.completion_preview(output_text);
 
             manager.publish_completion_once(BackgroundTaskCompleted {
                 task_id: task_id_clone,
@@ -918,6 +907,17 @@ impl BackgroundTaskManager {
         tasks.contains_key(task_id)
     }
 
+    /// Live tasks publish after persisting completion or progress. Use disk
+    /// as a slower safety net for these, but retain the one-second fallback
+    /// for detached work and tasks owned by another process.
+    pub fn wait_recheck_interval(&self, tasks: &[TaskStatusFile]) -> Duration {
+        let local = tasks.iter().all(|task| {
+            task.status != BackgroundTaskStatus::Running
+                || (!task.detached && self.is_live_task(&task.task_id))
+        });
+        Duration::from_secs(if local { 5 } else { 1 })
+    }
+
     /// Get full output of a task
     pub async fn output(&self, task_id: &str) -> Option<String> {
         let output_path = self.output_path_for(task_id);
@@ -958,7 +958,8 @@ impl BackgroundTaskManager {
         let deadline = TokioInstant::now() + max_wait;
         let timeout = tokio::time::sleep_until(deadline);
         tokio::pin!(timeout);
-        let mut poll = tokio::time::interval(Duration::from_secs(1));
+        let interval = self.wait_recheck_interval(std::slice::from_ref(&initial));
+        let mut poll = tokio::time::interval_at(TokioInstant::now() + interval, interval);
         poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {

@@ -323,6 +323,7 @@ fn subscribe_request(working_dir: Option<&str>) -> Request {
         working_dir: working_dir.map(str::to_string),
         selfdev: None,
         target_session_id: None,
+        require_live: false,
         client_instance_id: None,
         client_has_local_history: false,
         history_base: None,
@@ -482,6 +483,8 @@ async fn client_initiated_turn_fans_out_stream_and_terminal_events_to_live_attac
     let mut processing_task = None;
 
     start_processing_message(
+        &SessionAgents::default(),
+        None,
         ProcessingMessage {
             inline_html: false,
             jarvis_voice: false,
@@ -706,9 +709,16 @@ async fn terminal_done_then_immediate_message_reconciles_finished_turn() {
     // Another connection has accepted a turn but has not spawned its provider
     // task yet. Connection-local flags are idle and the Agent mutex is free.
     // Only the runtime reservation can reject this competing acceptance.
+    let sessions = SessionAgents::default();
+    sessions
+        .register_new(session_id.into(), agent.clone())
+        .await
+        .unwrap();
     let initial_messages = agent.lock().await.message_count();
     let other_connection = agent.lock().await.claim_server_turn().unwrap();
     start_processing_message(
+        &sessions,
+        None,
         ProcessingMessage {
             inline_html: false,
             jarvis_voice: false,
@@ -777,6 +787,8 @@ async fn terminal_done_then_immediate_message_reconciles_finished_turn() {
         assert!(state.session_id.is_none());
         assert!(state.task.is_none());
         start_processing_message(
+            &sessions,
+            None,
             message,
             session_id,
             &mut state,
@@ -847,6 +859,11 @@ async fn terminal_done_then_immediate_message_reconciles_finished_turn() {
     )
     .await;
     assert!(!*state.client_is_processing);
+    assert!(
+        sessions
+            .last_turn_failure(session_id, &*agent.lock().await)
+            .is_none()
+    );
     let persisted = crate::session::Session::load(session_id).unwrap();
     for expected in ["first turn", "acceptance back on laptop"] {
         assert!(
@@ -1027,6 +1044,8 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
         let (swarm_event_tx, _) = broadcast::channel(8);
 
         start_processing_message(
+            &SessionAgents::default(),
+            None,
             ProcessingMessage {
                 inline_html: false,
                 jarvis_voice: false,
@@ -1090,6 +1109,8 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
         // real content is stripped and the content runs as a new prompt (see
         // delivered_replay_is_reminder_only), so it is not a no-op.
         start_processing_message(
+            &SessionAgents::default(),
+            None,
             ProcessingMessage {
                 inline_html: false,
                 jarvis_voice: false,
@@ -1156,6 +1177,8 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
                 )?;
             }
             start_processing_message(
+                &SessionAgents::default(),
+                None,
                 ProcessingMessage {
                     inline_html: false,
                     jarvis_voice: false,
@@ -1252,6 +1275,8 @@ fn reload_starting_rejects_new_turns_for_multiple_sessions() {
             let mut processing_task = None;
 
             start_processing_message(
+                &SessionAgents::default(),
+                None,
                 ProcessingMessage {
                     inline_html: false,
                     jarvis_voice: false,
