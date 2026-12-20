@@ -138,10 +138,10 @@ impl SessionManager {
         let record = failures.get(sid)?;
         let age = record.at.elapsed();
         if age >= FAILURE_TTL
-            || !session
+            || session
                 .messages
                 .last()
-                .is_some_and(|tail| tail.id == record.tail_id)
+                .is_none_or(|tail| tail.id != record.tail_id)
         {
             failures.remove(sid);
             return None;
