@@ -188,7 +188,7 @@ impl CopilotApiProvider {
             github_token,
             bearer_token: Arc::new(tokio::sync::RwLock::new(None)),
             catalog: Arc::new(RwLock::new(
-                Self::load_persisted_catalog().unwrap_or_else(ModelCatalog::default),
+                Self::load_persisted_catalog().unwrap_or_default(),
             )),
             session_id: Uuid::new_v4().to_string(),
             machine_id: Self::get_or_create_machine_id(),
