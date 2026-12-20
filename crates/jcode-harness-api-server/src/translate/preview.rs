@@ -2,25 +2,6 @@ use super::BridgeState;
 use jcode_harness_api::HistoryMessage;
 use serde_json::Value;
 
-/// Flatten a stored message's `content` to plain text.
-///
-/// The daemon writes content either as a bare string or as an array of typed
-/// blocks, so both shapes are accepted; anything without text (a tool call, an
-/// image) contributes nothing rather than a placeholder.
-fn flatten_content(content: &Value) -> String {
-    if let Some(text) = content.as_str() {
-        return text.to_string();
-    }
-    let Some(blocks) = content.as_array() else {
-        return String::new();
-    };
-    blocks
-        .iter()
-        .filter_map(|block| block["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("")
-}
-
 impl BridgeState {
     /// The last `limit` messages of a session, read from its stored record.
     ///
@@ -51,7 +32,7 @@ impl BridgeState {
                 if role != "user" && role != "assistant" {
                     return None;
                 }
-                let content = flatten_content(&message["content"]);
+                let content = super::content::flatten(&message["content"]);
                 let role = if role == "user" {
                     message["display_role"].as_str().unwrap_or_else(|| {
                         jcode_harness_api::transcript::history_role(role, &content)

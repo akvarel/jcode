@@ -98,6 +98,7 @@ pub(super) async fn fixture() -> Result<Box<dyn Stream>> {
     connect(address, pin, key).await
 }
 
+#[cfg(test)]
 #[test]
 fn broker_requires_one_public_endpoint_and_exact_ed25519_pin() {
     let key = PrivateKey::random(&mut rand10::rng(), Algorithm::Ed25519)

@@ -42,6 +42,7 @@ pub(crate) fn snapshot_contains_route(
 
 #[path = "serverless_runtime/native_transport.rs"]
 mod native_transport;
+use native_transport::{byok_error_should_rotate, byok_failure_cooldown};
 #[path = "serverless_runtime/routing.rs"]
 mod routing;
 mod sandbox;
@@ -201,30 +202,6 @@ struct ByokTenantProvider {
     retry_recoverable_rate_limits: std::sync::atomic::AtomicBool,
     /// Account key of the vault route that served the latest request.
     served_account: Arc<std::sync::Mutex<Option<String>>>,
-}
-
-/// Only account-specific quota/auth failures can benefit from rotating the
-/// same provider. Context-size and transport errors cannot.
-fn byok_error_should_rotate(error: &anyhow::Error) -> bool {
-    let detail = format!("{error:#}");
-    if native_transport::is_transport_error(error)
-        || crate::network_retry::hosted_turn_stop(&detail).is_some()
-    {
-        return false;
-    }
-    if let Some(status) = jcode_provider_core::transport::native_http_status(&detail)
-        && !matches!(status, 401 | 402 | 403 | 429)
-    {
-        return false;
-    }
-    jcode_provider_core::classify_failover_error_message(&detail).should_mark_provider_unavailable()
-}
-
-fn byok_failure_cooldown(error: &anyhow::Error) -> std::time::Duration {
-    // Match the local account router's five-minute runtime cooldown unless
-    // the provider supplied a more precise reset hint.
-    jcode_provider_core::retry_after::retry_after_from_error(error)
-        .unwrap_or(std::time::Duration::from_secs(5 * 60))
 }
 
 fn require_supported_byok_provider(provider: &str) -> Result<()> {

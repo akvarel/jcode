@@ -32,7 +32,7 @@ fn valid(id: &str) -> bool {
 
 fn milliseconds(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
+        .unwrap_or(std::time::Duration::ZERO)
         .as_millis() as i64
 }
 
@@ -308,7 +308,10 @@ fn summary(store: &TenantStore, id: &str, limit: u64) -> Result<Summary> {
     Ok(Summary {
         title,
         bytes: meta.len(),
-        updated: meta.modified().ok().map(milliseconds),
+        updated: match meta.modified() {
+            Ok(time) => Some(milliseconds(time)),
+            Err(_) => None, // Some filesystems do not report modification times.
+        },
     })
 }
 
@@ -346,14 +349,12 @@ fn candidates(store: &TenantStore, active: &TurnCancellations) -> Result<Vec<(i6
     let mut seen = std::collections::HashSet::new();
     let iter = rustix::fs::Dir::read_from(&dir).map_err(|_| anyhow!(UNAVAILABLE))?;
     for entry in iter.take(4096).flatten() {
-        let Some(id) = entry
-            .file_name()
-            .to_str()
-            .ok()
-            .and_then(|n| {
-                n.strip_suffix(".checkpoint.json")
-                    .or_else(|| n.strip_suffix(".json"))
-            })
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        let Some(id) = name
+            .strip_suffix(".checkpoint.json")
+            .or_else(|| name.strip_suffix(".json"))
             .filter(|id| valid(id))
         else {
             continue;
@@ -428,6 +429,7 @@ pub(super) fn list(
 }
 
 #[cfg(unix)]
+#[cfg(test)]
 #[test]
 fn settings_unlock_before_an_inherited_descriptor_closes() {
     let file = tempfile::NamedTempFile::new().unwrap();

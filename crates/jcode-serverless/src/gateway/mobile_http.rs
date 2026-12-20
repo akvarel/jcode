@@ -85,13 +85,21 @@ impl MobileWorkspace {
 
 async fn bounded_json(mut response: reqwest::Response) -> Option<serde_json::Value> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(_) => return None,
+        };
         if bytes.len() + chunk.len() > 64 * 1024 {
             return None;
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes).ok()
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Some(value),
+        Err(_) => None, // A malformed upstream response is unavailable.
+    }
 }
 
 async fn primary_slots(ctx: &TenantContext) -> Option<Vec<String>> {
@@ -99,19 +107,23 @@ async fn primary_slots(ctx: &TenantContext) -> Option<Vec<String>> {
         return None;
     };
     let host = endpoint.strip_prefix("http://").unwrap_or(endpoint);
-    let response = reqwest::Client::builder()
+    let Ok(client) = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()
-        .ok()?
+    else {
+        return None;
+    };
+    let Ok(response) = client
         .get(format!("http://{host}/v1/vault/providers"))
         .header(GRANT_HEADER, grant.expose())
         .send()
         .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
+        .and_then(reqwest::Response::error_for_status)
+    else {
+        return None;
+    };
     let value = bounded_json(response).await?;
     Some(
         value["providers"]
@@ -178,7 +190,10 @@ pub(super) async fn handle(
                 | ApiRequest::SetModel { .. }
                 | ApiRequest::ListModels { .. }
         ) {
-            primary_slots(ctx).await.unwrap_or_default()
+            match primary_slots(ctx).await {
+                Some(slots) => slots,
+                None => Vec::new(),
+            }
         } else {
             Vec::new()
         };
@@ -254,7 +269,10 @@ pub(super) async fn handle(
     }
     // A tenant grant and a workspace entitlement must never be spliced across
     // two accounts, even by the holder of both credentials.
-    if verify(account.expose().to_owned()).await.as_ref().ok() != Some(ctx.tenant_id()) {
+    if !verify(account.expose().to_owned())
+        .await
+        .is_ok_and(|tenant| &tenant == ctx.tenant_id())
+    {
         return respond(
             stream,
             "403 Forbidden",

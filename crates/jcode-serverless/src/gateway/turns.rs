@@ -505,7 +505,8 @@ pub(super) async fn handle_live_turn(
         && jcode_provider_core::oauth_account_label(method).is_some()
         && let Some(key) = jcode_provider_core::route_pool_key(method)
     {
-        let _ = active.progress.renewal_account.set(key);
+        // The first renewal account remains authoritative for this turn.
+        active.progress.renewal_account.get_or_init(|| key);
     }
     if resumed.is_some() {
         active.progress.snapshot().committed = true;

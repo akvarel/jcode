@@ -388,3 +388,25 @@ pub(super) fn instantiate(
         },
     )
 }
+
+/// Only account-specific quota/auth failures can benefit from rotating the
+/// same provider. Context-size and transport errors cannot.
+pub(super) fn byok_error_should_rotate(error: &anyhow::Error) -> bool {
+    let detail = format!("{error:#}");
+    if is_transport_error(error) || crate::network_retry::hosted_turn_stop(&detail).is_some() {
+        return false;
+    }
+    if let Some(status) = jcode_provider_core::transport::native_http_status(&detail)
+        && !matches!(status, 401 | 402 | 403 | 429)
+    {
+        return false;
+    }
+    jcode_provider_core::classify_failover_error_message(&detail).should_mark_provider_unavailable()
+}
+
+pub(super) fn byok_failure_cooldown(error: &anyhow::Error) -> std::time::Duration {
+    // Match the local account router's five-minute runtime cooldown unless
+    // the provider supplied a more precise reset hint.
+    jcode_provider_core::retry_after::retry_after_from_error(error)
+        .unwrap_or(std::time::Duration::from_secs(5 * 60))
+}

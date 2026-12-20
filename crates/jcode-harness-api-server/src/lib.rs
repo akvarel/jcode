@@ -613,7 +613,7 @@ where
                 // Check its connected users, not a list assembled from disk.
                 // A failed or unsupported probe must also fail closed.
                 if state.require_live && !live_attach_supported && request["req"] == "attach_session" {
-                    let target = request["session_id"].as_str().unwrap_or_default();
+                    let target = request["session_id"].as_str().unwrap_or("");
                     if !daemon_user_connections(&legacy_socket).await.session_ids.contains(target) {
                         write_json_line(&mut write_half, &ServerFrame::reply(
                             request["id"].as_u64().unwrap_or(0),
