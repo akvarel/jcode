@@ -98,7 +98,14 @@ async fn bounded_json(mut response: reqwest::Response) -> Option<serde_json::Val
     }
     match serde_json::from_slice(&bytes) {
         Ok(value) => Some(value),
-        Err(_) => None, // A malformed upstream response is unavailable.
+        Err(error) => {
+            tracing::debug!(
+                line = error.line(),
+                column = error.column(),
+                "Malformed mobile gateway response"
+            );
+            None
+        }
     }
 }
 
@@ -192,7 +199,10 @@ pub(super) async fn handle(
         ) {
             match primary_slots(ctx).await {
                 Some(slots) => slots,
-                None => Vec::new(),
+                None => {
+                    super::oplog::log("Mobile gateway provider slot inventory unavailable");
+                    Vec::new()
+                }
             }
         } else {
             Vec::new()

@@ -305,10 +305,12 @@ impl AuthExchangeRequest {
     }
 }
 
+pub type MobileModelInventory = fn(&[String]) -> Vec<jcode_harness_api::ModelRouteInfo>;
+
 #[derive(Clone, Default)]
 pub struct GatewayHandlers {
     /// Discover provider-default models only for slots reported by this tenant's vault.
-    pub mobile_models: Option<fn(&[String]) -> Vec<jcode_harness_api::ModelRouteInfo>>,
+    pub mobile_models: Option<MobileModelInventory>,
     pub turn_admission: Option<TurnAdmission>,
     pub turn_executor: Option<TurnExecutor>,
     pub worker_attach: Option<WorkerAttachHandler>,
