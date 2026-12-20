@@ -23,6 +23,9 @@ mod elapsed_review;
 mod model;
 mod orchestration_watchdog;
 mod ownership;
+mod preview;
+#[cfg(test)]
+mod preview_tests;
 mod progress;
 mod scoped;
 #[path = "background/stall_watchdog.rs"]
@@ -262,11 +265,7 @@ impl BackgroundTaskManager {
 
         Self::write_status_file(status_path, &status).await;
 
-        let output_preview = if output.len() > 500 {
-            format!("{}...", crate::util::truncate_str(&output, 500))
-        } else {
-            output
-        };
+        let output_preview = status.completion_preview(output);
         self.publish_completion_once(BackgroundTaskCompleted {
             task_id: status.task_id.clone(),
             tool_name: status.tool_name.clone(),
@@ -282,6 +281,132 @@ impl BackgroundTaskManager {
         });
 
         status
+    }
+
+    /// True when a non-detached `Running` status file provably belongs to a
+    /// process image that no longer exists, so no future can ever finalize it.
+    ///
+    /// Rules, deliberately conservative because the task dir is shared by
+    /// every jcode process on the machine:
+    /// - Terminal, detached, or pid-bearing files are never orphans here
+    ///   (detached reconciliation is `finalize_detached_status_if_needed`).
+    /// - Files owned by this exact process image are never orphans: the
+    ///   initial status file is written before the task lands in the live
+    ///   map, so "Running + not in map + my instance" can simply mean the
+    ///   task is still bootstrapping.
+    /// - Files owned by this PID but a different instance token are orphans:
+    ///   an exec-based reload replaced the process image, so the owning
+    ///   future is gone even though the PID matches.
+    /// - Files owned by another PID are orphans only once that process is
+    ///   dead.
+    /// - Files without owner metadata (written by older builds) are left
+    ///   alone; only the explicit startup sweep in
+    ///   [`Self::reconcile_orphaned_tasks`] handles those.
+    fn status_is_reconcilable_orphan(status: &TaskStatusFile) -> bool {
+        if status.status != BackgroundTaskStatus::Running || status.detached || status.pid.is_some()
+        {
+            return false;
+        }
+        let Some(owner_pid) = status.owner_pid else {
+            return false;
+        };
+        if status.owner_instance.as_deref() == Some(model::process_instance_token()) {
+            return false;
+        }
+        if owner_pid == std::process::id() {
+            return true;
+        }
+        !crate::platform::is_process_running(owner_pid)
+    }
+
+    /// Finalize an orphaned non-detached `Running` status file as `Failed`.
+    ///
+    /// The owning process's task future died with the process (crash or
+    /// exec-based server reload), so without this the file reads `Running`
+    /// forever: `bg list`/`bg status` show a phantom task and `bg wait`
+    /// blocks until its timeout.
+    async fn finalize_orphaned_status_if_needed(
+        &self,
+        mut status: TaskStatusFile,
+        status_path: &std::path::Path,
+    ) -> TaskStatusFile {
+        if !Self::status_is_reconcilable_orphan(&status) {
+            return status;
+        }
+        // Belt and braces: never rewrite a task this process is executing.
+        if self.is_live_task(&status.task_id) {
+            return status;
+        }
+
+        let completed_at = Utc::now();
+        let duration_secs = Self::status_duration_secs(&status.started_at, completed_at);
+        let error =
+            "Task orphaned: the owning server process exited (reloaded or crashed) before the task finished"
+                .to_string();
+        status.status = BackgroundTaskStatus::Failed;
+        status.exit_code = None;
+        status.error = Some(error.clone());
+        status.completed_at = Some(completed_at.to_rfc3339());
+        status.duration_secs = duration_secs;
+        push_task_event(
+            &mut status,
+            terminal_event_record(BackgroundTaskStatus::Failed, None, Some(&error)),
+        );
+        Self::write_status_file(status_path, &status).await;
+
+        let output_path = self.output_path_for(&status.task_id);
+        let output = fs::read_to_string(&output_path).await.unwrap_or_default();
+        let output_preview = status.completion_preview(output);
+        self.publish_completion_once(BackgroundTaskCompleted {
+            task_id: status.task_id.clone(),
+            tool_name: status.tool_name.clone(),
+            display_name: status.display_name.clone(),
+            session_id: status.session_id.clone(),
+            status: BackgroundTaskStatus::Failed,
+            exit_code: None,
+            output_preview,
+            output_file: output_path,
+            duration_secs: duration_secs.unwrap_or_default(),
+            notify: status.notify,
+            wake: status.wake,
+        });
+
+        status
+    }
+
+    /// Startup/reload sweep: mark orphaned non-detached `Running` status
+    /// files as `Failed` with a "server reloaded" note.
+    ///
+    /// Only owner-tagged files are considered, using the liveness rules of
+    /// [`Self::status_is_reconcilable_orphan`]. Files without owner metadata
+    /// (written by older builds, or by processes that legitimately still run
+    /// them) are left untouched: the task dir is shared machine-wide, so
+    /// without owner metadata there is no safe way to distinguish a phantom
+    /// from another live process's task. Returns how many files were
+    /// reconciled.
+    pub async fn reconcile_orphaned_tasks(&self) -> usize {
+        let mut reconciled = 0;
+        let Ok(mut entries) = fs::read_dir(&self.output_dir).await else {
+            return reconciled;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(status) = self.read_status_file(&path).await else {
+                continue;
+            };
+            if !Self::status_is_reconcilable_orphan(&status) {
+                continue;
+            }
+            if self.tasks.read().await.contains_key(&status.task_id) {
+                continue;
+            }
+            self.finalize_orphaned_status_if_needed(status, &path).await;
+            reconciled += 1;
+        }
+        reconciled
     }
 
     pub fn reserve_task_info(&self) -> BackgroundTaskInfo {
@@ -510,16 +635,10 @@ impl BackgroundTaskManager {
             tasks_for_prune.write().await.remove(&task_id_clone);
 
             // Read output preview for notification
-            let output_preview = tokio::fs::read_to_string(&output_path_clone)
+            let output = tokio::fs::read_to_string(&output_path_clone)
                 .await
-                .map(|s| {
-                    if s.len() > 500 {
-                        format!("{}...", crate::util::truncate_str(&s, 500))
-                    } else {
-                        s
-                    }
-                })
                 .unwrap_or_default();
+            let output_preview = final_status.completion_preview(output);
 
             // Publish completion event to the bus
             manager.publish_completion_once(BackgroundTaskCompleted {
@@ -751,11 +870,7 @@ impl BackgroundTaskManager {
             }
             tasks_for_prune.write().await.remove(&task_id_clone);
 
-            let output_preview = if output_text.len() > 500 {
-                format!("{}...", crate::util::truncate_str(&output_text, 500))
-            } else {
-                output_text
-            };
+            let output_preview = final_status.completion_preview(output_text);
 
             manager.publish_completion_once(BackgroundTaskCompleted {
                 task_id: task_id_clone,
@@ -918,6 +1033,17 @@ impl BackgroundTaskManager {
         tasks.contains_key(task_id)
     }
 
+    /// Live tasks publish after persisting completion or progress. Use disk
+    /// as a slower safety net for these, but retain the one-second fallback
+    /// for detached work and tasks owned by another process.
+    pub fn wait_recheck_interval(&self, tasks: &[TaskStatusFile]) -> Duration {
+        let local = tasks.iter().all(|task| {
+            task.status != BackgroundTaskStatus::Running
+                || (!task.detached && self.is_live_task(&task.task_id))
+        });
+        Duration::from_secs(if local { 5 } else { 1 })
+    }
+
     /// Get full output of a task
     pub async fn output(&self, task_id: &str) -> Option<String> {
         let output_path = self.output_path_for(task_id);
@@ -958,7 +1084,8 @@ impl BackgroundTaskManager {
         let deadline = TokioInstant::now() + max_wait;
         let timeout = tokio::time::sleep_until(deadline);
         tokio::pin!(timeout);
-        let mut poll = tokio::time::interval(Duration::from_secs(1));
+        let interval = self.wait_recheck_interval(std::slice::from_ref(&initial));
+        let mut poll = tokio::time::interval_at(TokioInstant::now() + interval, interval);
         poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {

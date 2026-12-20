@@ -9,6 +9,8 @@ pub use jcode_todo_policy::*;
 
 #[path = "todo_handoff.rs"]
 pub mod handoff;
+mod poke_guard;
+pub use poke_guard::{AutoPokeGuard, TOOL_FREE_POKE_NOTICE};
 
 use jcode_todo_policy::store::{TodoFile, TodoReviewState, todo_file_path};
 

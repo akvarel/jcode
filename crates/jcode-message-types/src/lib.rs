@@ -1,8 +1,10 @@
 #![cfg_attr(not(test), deny(unsafe_code))]
+pub mod cache;
+pub use cache::{CacheControl, CacheWriteTtls};
 pub mod content_capacity;
 pub mod provider_native;
 mod shared_content;
-pub use shared_content::SharedContent;
+pub use shared_content::{SharedContent, WeakSharedContent};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolCall {
@@ -118,26 +120,8 @@ pub struct Message {
     pub tool_duration_ms: Option<u64>,
 }
 
-/// Cache control metadata for prompt caching
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CacheControl {
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ttl: Option<String>,
-}
-
-impl CacheControl {
-    pub fn ephemeral(ttl: Option<String>) -> Self {
-        Self {
-            kind: "ephemeral".to_string(),
-            ttl,
-        }
-    }
-}
-
 /// Content block within a message
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
     Text {
@@ -822,14 +806,33 @@ impl std::fmt::Display for ConnectionPhase {
     }
 }
 
+/// Display-only access method. It carries no credential material or billing
+/// policy, and is never a request to change the next route.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ServingAuth {
+    Oauth,
+    ApiKey,
+    NoAuth,
+    EntraId,
+    Oidc,
+    Subscription,
+    AwsSdk,
+    #[serde(other)]
+    Unknown,
+}
+
 /// Streaming event from provider.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum StreamEvent {
     /// Text content delta
     TextDelta(String),
-    /// A queued user message was injected into a remote agent loop mid-turn.
+    /// A queued message or notice was injected into a remote agent loop mid-turn.
     SoftInterruptRelayed {
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_role: Option<String>,
+        #[serde(default)]
         client_ids: Vec<String>,
     },
     /// Correct a completed message using late provider metadata. Only replace
@@ -893,12 +896,34 @@ pub enum StreamEvent {
     /// duplicating. Only uncommitted drafts may roll back. Generated files,
     /// native actions and tool receipts cannot be discarded or replayed.
     RetryRollback { attempt: u32, max: u32 },
+    /// Messages emits this immediately before its final TokenUsage, when known.
+    CacheWriteTtls(CacheWriteTtls),
+    /// Local API-key estimate in billionths of USD. None means explicitly
+    /// unpriced. Never trust or relay a worker's claim about a local charge.
+    #[serde(skip)]
+    MeteredCost(Option<u64>),
+    /// The bound transport's convention for the next usage snapshot. A relay
+    /// keeps its own identity. Only the reverse RPC frame carries the bit.
+    #[serde(skip)]
+    InputIncludesCache(bool),
     /// Token usage update
     TokenUsage {
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
         cache_read_input_tokens: Option<u64>,
         cache_creation_input_tokens: Option<u64>,
+    },
+    /// Process-local diagnostics, never content or evidence of an accepted request.
+    /// Only the compared CacheEvidence may be sent to another process.
+    #[serde(skip)]
+    CacheObservation(cache::CacheObservation),
+    /// The executor's accepted request, before any response alias refinement.
+    /// Local only, so another worker cannot supply our authentication method.
+    /// Unlike ResolvedModel this is not input to usage accounting.
+    #[serde(skip)]
+    ServingRoute {
+        model: String,
+        auth_method: ServingAuth,
     },
     /// Active transport/connection type for this stream
     ConnectionType { connection: String },
@@ -911,6 +936,9 @@ pub enum StreamEvent {
         tier: String,
         requested: Option<String>,
     },
+    /// Confirmed serving route, not a selection request. `account_key` is a
+    /// non-secret vault identifier such as `openai-api` or `claude:work`.
+    ServingAccount { account_key: String },
     /// Error occurred
     Error {
         message: String,

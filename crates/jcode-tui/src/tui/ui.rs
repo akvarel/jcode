@@ -156,12 +156,13 @@ use memory_ui::{
 };
 use memory_ui::{group_into_tiles, render_memory_tiles, split_by_display_width};
 use messages::get_cached_message_lines;
+#[cfg(test)]
+pub(crate) use messages::render_tool_message;
 #[cfg_attr(test, allow(unused_imports))]
 pub(crate) use messages::{
     SWARM_AGENT_SNAPSHOT_TITLE, TodoCardAgent, TodoCardBackgroundTask, compact_swarm_await_summary,
     encode_swarm_agent_snapshot, render_assistant_message, render_background_task_message,
-    render_reasoning_message, render_swarm_message, render_system_message, render_tool_message,
-    render_usage_message,
+    render_reasoning_message, render_swarm_message, render_system_message, render_usage_message,
 };
 pub(crate) use output_style::adapt_buffer_for_emoji_preference;
 pub use pinned_ui::{
@@ -912,7 +913,7 @@ struct BodyCacheKey {
     /// body exactly like an image-set change does.
     expanded_images_version: u64,
     /// Live swarm-member data renders beneath the tool call that spawned each
-    /// member, so status/todo/tool-intent updates must invalidate the body.
+    /// member. A change needs to refresh those rows, not the entire body.
     swarm_members_signature: u64,
     latex_rendering: crate::config::LatexRenderingMode,
     show_link_urls: bool,
@@ -930,6 +931,8 @@ struct BodyCacheEntry {
     /// stitches older history above a cached suffix must verify numbering
     /// continuity against the offset the base was built with.
     prompt_offset: usize,
+    /// Includes queued prompts, which also affect baked-in prompt colors.
+    prompt_color_count: usize,
 }
 
 const BODY_CACHE_MAX_ENTRIES: usize = 8;
@@ -988,76 +991,6 @@ impl BodyCacheState {
     }
 
     #[cfg(test)]
-    fn best_incremental_base(
-        &self,
-        key: &BodyCacheKey,
-        _msg_count: usize,
-    ) -> Option<(Arc<PreparedMessages>, usize)> {
-        let regular = self
-            .entries
-            .iter()
-            .filter(|entry| {
-                entry.msg_count > 0
-                    && entry.key.width == key.width
-                    && entry.key.diff_mode == key.diff_mode
-                    && entry.key.diagram_mode == key.diagram_mode
-                    && entry.key.centered == key.centered
-                    && entry.key.compact_thinking == key.compact_thinking
-                    && entry.key.mermaid_aspect_bucket == key.mermaid_aspect_bucket
-                    // Anchored inline images render inside the body, and a
-                    // late-arriving image may target an already-prepared
-                    // message; only reuse bases built with the same image set.
-                    && entry.key.pin_images == key.pin_images
-                    && entry.key.inline_images_visible == key.inline_images_visible
-                    && entry.key.images_signature == key.images_signature
-                    && entry.key.expanded_images_version == key.expanded_images_version
-                    && entry.key.swarm_members_signature == key.swarm_members_signature
-                    && entry.key.latex_rendering == key.latex_rendering
-                    && entry.key.show_link_urls == key.show_link_urls
-                    && entry.key.last_response_age_label == key.last_response_age_label
-            })
-            .max_by_key(|entry| entry.msg_count)
-            .map(|entry| (entry.prepared.clone(), entry.msg_count));
-        let oversized = self
-            .oversized_entries
-            .iter()
-            .filter(|entry| {
-                entry.msg_count > 0
-                    && entry.key.width == key.width
-                    && entry.key.diff_mode == key.diff_mode
-                    && entry.key.diagram_mode == key.diagram_mode
-                    && entry.key.centered == key.centered
-                    && entry.key.compact_thinking == key.compact_thinking
-                    && entry.key.mermaid_aspect_bucket == key.mermaid_aspect_bucket
-                    // Anchored inline images render inside the body, and a
-                    // late-arriving image may target an already-prepared
-                    // message; only reuse bases built with the same image set.
-                    && entry.key.pin_images == key.pin_images
-                    && entry.key.inline_images_visible == key.inline_images_visible
-                    && entry.key.images_signature == key.images_signature
-                    && entry.key.expanded_images_version == key.expanded_images_version
-                    && entry.key.swarm_members_signature == key.swarm_members_signature
-                    && entry.key.latex_rendering == key.latex_rendering
-                    && entry.key.show_link_urls == key.show_link_urls
-                    && entry.key.last_response_age_label == key.last_response_age_label
-            })
-            .max_by_key(|entry| entry.msg_count)
-            .map(|entry| (entry.prepared.clone(), entry.msg_count));
-
-        match (regular, oversized) {
-            (Some(left), Some(right)) => {
-                if left.1 >= right.1 {
-                    Some(left)
-                } else {
-                    Some(right)
-                }
-            }
-            (Some(entry), None) | (None, Some(entry)) => Some(entry),
-            (None, None) => None,
-        }
-    }
-
-    #[cfg(test)]
     fn insert(
         &mut self,
         key: BodyCacheKey,
@@ -1066,7 +999,7 @@ impl BodyCacheState {
         prompt_offset: usize,
     ) {
         let prepared_bytes = estimate_prepared_messages_bytes(&prepared);
-        self.insert_with_bytes(key, prepared, prepared_bytes, msg_count, prompt_offset);
+        self.insert_with_bytes(key, prepared, prepared_bytes, msg_count, prompt_offset, 0);
     }
 
     fn insert_with_bytes(
@@ -1076,6 +1009,7 @@ impl BodyCacheState {
         prepared_bytes: usize,
         msg_count: usize,
         prompt_offset: usize,
+        prompt_color_count: usize,
     ) {
         if prepared_bytes > BODY_CACHE_MAX_BYTES {
             if let Some(pos) = self
@@ -1091,6 +1025,7 @@ impl BodyCacheState {
                 prepared_bytes,
                 msg_count,
                 prompt_offset,
+                prompt_color_count,
             });
             while self.oversized_entries.len() > BODY_OVERSIZED_CACHE_MAX_ENTRIES {
                 self.oversized_entries.pop_back();
@@ -1123,6 +1058,7 @@ impl BodyCacheState {
             prepared_bytes,
             msg_count,
             prompt_offset,
+            prompt_color_count,
         });
         while self.entries.len() > BODY_CACHE_MAX_ENTRIES
             || self.total_bytes() > BODY_CACHE_MAX_BYTES
@@ -1340,6 +1276,7 @@ pub(super) fn release_frame_refs_to_body(base: &Arc<PreparedMessages>) {
 /// Drop only reconstructible presentation data. Call after retaining a bounded
 /// terminal frame so idle repaints cannot immediately recreate these caches.
 pub(crate) fn release_idle_render_caches() {
+    messages::clear_todo_payload_cache();
     jcode_tui_messages::clear_message_cache();
     jcode_tui_markdown::clear_highlight_cache();
     if let Ok(mut cache) = body_cache().lock() {
@@ -2628,6 +2565,8 @@ pub(crate) fn debug_chat_image_regions_json() -> String {
 #[path = "ui/overflow.rs"]
 mod overflow;
 use overflow::transcript_definitely_overflows;
+#[path = "ui/replay.rs"]
+mod replay;
 fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     let secondary = secondary_render_active();
     if !secondary {
@@ -2938,13 +2877,18 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     let next_prompt = input_ui::next_input_prompt_number(app);
     let user_count = next_prompt.saturating_sub(1);
 
-    // Calculate input height based on the same wrapping logic used for rendering
-    // (max 10 lines visible, scrolls if more).
-    let base_input_height =
-        input_ui::wrapped_input_line_count(app, input_width, next_prompt + pending_count).min(10)
-            as u16;
-    // Add 1 line for command suggestions, shell mode hints, or the Ctrl+Enter hint.
-    let hint_line_height = input_ui::input_hint_line_height(app);
+    // Dashboard evidence belongs outside the scrollable transcript, in place
+    // of the editable prompt. Reserve exactly the rows we will paint.
+    let replay_banner = app
+        .replay_snapshot()
+        .map(|facts| replay::banner(facts, input_width));
+    let (base_input_height, hint_line_height) = if let Some(rows) = &replay_banner {
+        (rows.len() as u16, 0)
+    } else {
+        let lines =
+            input_ui::wrapped_input_line_count(app, input_width, next_prompt + pending_count);
+        (lines.min(10) as u16, input_ui::input_hint_line_height(app))
+    };
     let inline_block_height: u16 = inline_ui_height(app);
     let blocker_lines = messages::todo_blocker_footer(app.pinned_todos_payload(), chat_area.width);
     let blocker_height = blocker_lines
@@ -3452,13 +3396,17 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         frame.render_widget(Paragraph::new(blocker_lines), chunks[6]);
     }
 
-    let _input_cursor = input_ui::draw_input(
-        frame,
-        app,
-        input_area,
-        user_count + pending_count + 1,
-        &mut debug_capture,
-    );
+    if let Some(rows) = replay_banner {
+        frame.render_widget(Paragraph::new(rows), input_area);
+    } else {
+        input_ui::draw_input(
+            frame,
+            app,
+            input_area,
+            user_count + pending_count + 1,
+            &mut debug_capture,
+        );
+    }
     if queue_area.height > 0 {
         if let Some(ref mut capture) = debug_capture {
             capture.render_order.push("draw_queued".to_string());

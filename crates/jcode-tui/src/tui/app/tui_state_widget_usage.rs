@@ -99,7 +99,7 @@ impl App {
             if let Some(provider) = provider
                 && let Some(label) = remote_oauth_account_label(
                     self.remote_provider_oauth_account_label.as_deref(),
-                    self.session.route_api_method.as_deref(),
+                    self.remote_credential_route_hint(),
                 )
                 && let Some(snapshot) = crate::tui::ui::header::startup_limits::for_overview(
                     provider,
@@ -141,23 +141,8 @@ impl App {
             None
         };
 
-        // On a resumed session, `token_accounting.total_*` is reset to 0 and the
-        // prior usage lives in `remote_total_tokens` (restored from history). Add
-        // them so the widget's "in + out" reflects the whole session, mirroring
-        // the `/cache` stats path, rather than only tokens seen since resume.
-        let (display_input_tokens, display_output_tokens) =
-            if let Some((hist_in, hist_out)) = self.remote_total_tokens {
-                (
-                    hist_in.saturating_add(self.token_accounting.total_input_tokens),
-                    hist_out.saturating_add(self.token_accounting.total_output_tokens),
-                )
-            } else {
-                (
-                    self.token_accounting.total_input_tokens,
-                    self.token_accounting.total_output_tokens,
-                )
-            };
-
+        let (display_input_tokens, display_output_tokens) = self.observed_session_tokens();
+        let tokens_partial = self.cost.tokens_partial();
         let cost_based_usage = || crate::tui::info_widget::UsageInfo {
             provider: crate::tui::info_widget::UsageProvider::CostBased,
             primary_limit_label: None,
@@ -168,14 +153,24 @@ impl App {
             seven_day_resets_at: None,
             spark: None,
             spark_resets_at: None,
-            total_cost: self.cost.total_cost,
+            total_cost: self.cost.total_cost as f32 + self.streaming.response_output.pending_cost,
+            estimated_output_cost: if self.is_processing {
+                self.streaming.response_output.estimated_output_cost()
+            } else {
+                0.0
+            },
+            tokens_partial,
             input_tokens: display_input_tokens,
             output_tokens: display_output_tokens,
             cache_read_tokens: self.streaming.streaming_cache_read_tokens,
             cache_write_tokens: self.streaming.streaming_cache_creation_tokens,
             output_tps,
             limit_reached: false,
-            available: true,
+            available: self.cost.price_available()
+                && (self.cost.priced
+                    || self.streaming.response_output.pending_cost > 0.0
+                    || (self.is_processing
+                        && self.streaming.response_output.estimated_output_cost() > 0.0)),
             account_hint: None,
         };
 
@@ -219,6 +214,8 @@ impl App {
                 spark: None,
                 spark_resets_at: None,
                 total_cost: 0.0,
+                estimated_output_cost: 0.0,
+                tokens_partial,
                 input_tokens: display_input_tokens,
                 output_tokens: display_output_tokens,
                 cache_read_tokens: None,
@@ -243,7 +240,7 @@ impl App {
                     // local HTTP refresh with this machine's credentials.
                     return Some(remote_oauth_widget_usage_for_route(
                         crate::tui::info_widget::UsageProvider::Anthropic,
-                        self.session.route_api_method.as_deref(),
+                        self.remote_credential_route_hint(),
                         self.remote_provider_oauth_account_label.as_deref(),
                         false,
                         output_tps,
@@ -268,6 +265,8 @@ impl App {
                     spark: None,
                     spark_resets_at: None,
                     total_cost: 0.0,
+                    estimated_output_cost: 0.0,
+                    tokens_partial: false,
                     input_tokens: 0,
                     output_tokens: 0,
                     cache_read_tokens: None,
@@ -293,7 +292,7 @@ impl App {
                     // credentials and can show a different account's windows.
                     return Some(remote_oauth_widget_usage_for_route(
                         crate::tui::info_widget::UsageProvider::OpenAI,
-                        self.session.route_api_method.as_deref(),
+                        self.remote_credential_route_hint(),
                         self.remote_provider_oauth_account_label.as_deref(),
                         self.usage_reset.openai_quota_rejected,
                         output_tps,
@@ -346,6 +345,8 @@ impl App {
                         .as_ref()
                         .and_then(|w| w.resets_at.clone()),
                     total_cost: 0.0,
+                    estimated_output_cost: 0.0,
+                    tokens_partial: false,
                     input_tokens: 0,
                     output_tokens: 0,
                     cache_read_tokens: None,
@@ -356,6 +357,11 @@ impl App {
                     available: openai_usage.has_limits() && openai_usage.last_error.is_none(),
                     account_hint: None,
                 })
+            }
+            WidgetProviderKind::Gemini
+                if self.cost.priced || self.cost.remote_call.pricing.is_some() =>
+            {
+                Some(cost_based_usage())
             }
             WidgetProviderKind::Gemini => None,
             WidgetProviderKind::OpenRouter => {

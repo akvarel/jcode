@@ -185,7 +185,7 @@ fn counts_report_serializes_to_json() {
     assert_eq!(json, r#"{"total":4,"streaming":2}"#);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn menubar_sandbox_detection() {
     use std::ffi::OsStr;
@@ -229,7 +229,7 @@ fn menubar_sandbox_detection() {
     ));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn menubar_sandbox_detects_consistent_home_override() {
     use std::path::Path;
@@ -257,7 +257,7 @@ fn menubar_sandbox_detects_consistent_home_override() {
     ));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn menubar_sandbox_accepts_symlinked_real_home() {
     let tmp = tempfile::tempdir().unwrap();
@@ -274,7 +274,7 @@ fn menubar_sandbox_accepts_symlinked_real_home() {
     ));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn menubar_sandbox_fails_closed_without_passwd_home() {
     use std::ffi::OsStr;
@@ -305,8 +305,10 @@ fn menubar_helper_pids_matches_only_exact_menubar_argv() {
               103 /Users/me/.local/bin/jcode menubar --x\n\
               104 /usr/bin/vim menubar\n\
               105 /Users/me/.local/bin/jcode menubar\n\
+              106 /Applications/Jcode.app/Contents/MacOS/jcode menubar\n\
+              107 /Applications/Jcode.app/Contents/MacOS/jcode menubar --ensure\n\
               junk\n";
-    assert_eq!(menubar_helper_pids(ps, 105), vec![100, 101]);
+    assert_eq!(menubar_helper_pids(ps, 105), vec![100, 101, 106]);
 }
 
 #[cfg(unix)]

@@ -504,13 +504,11 @@ pub(super) fn invalidate_openai_usage_after_reset(access_token: &str, account_la
             map.remove(&openai_usage_cache_key(access_token, None));
         }
     }
-    if let Some(cache) = super::PROVIDER_USAGE_CACHE.get()
-        && let Ok(mut map) = cache.lock()
-    {
+    if let Ok(mut cache) = super::PROVIDER_USAGE_CACHE.lock() {
         // Removing just OpenAI can leave an all-fresh map of other providers,
         // causing fetch_all_provider_usage to skip fetching OpenAI entirely.
         // Their per-account caches remain intact, so clearing this aggregate is cheap.
-        map.clear();
+        *cache = None;
     }
 }
 
@@ -541,11 +539,9 @@ pub(super) fn invalidate_anthropic_usage_after_reset(account_label: Option<&str>
             super::disk_cache::invalidate(|key| key.starts_with("token:") || key == "label:default")
         }
     }
-    if let Some(cache) = super::PROVIDER_USAGE_CACHE.get()
-        && let Ok(mut map) = cache.lock()
-    {
+    if let Ok(mut cache) = super::PROVIDER_USAGE_CACHE.lock() {
         // As for OpenAI: a partially cleared aggregate would skip the refetch.
-        map.clear();
+        *cache = None;
     }
 }
 
@@ -773,12 +769,7 @@ pub(super) fn provider_report_from_usage_data(
         provider_name: display_name,
         limits,
         extra_info,
-        hard_limit_reached: false,
-        openai_reset_credits: None,
-        anthropic_limit_reset: None,
-        error: None,
-        oauth_source_key: None,
-        last_used_unix_secs: None,
+        ..ProviderUsage::default()
     }
 }
 
@@ -850,11 +841,10 @@ pub(super) fn usage_data_from_provider_report(report: &ProviderUsage) -> UsageDa
 pub(super) fn openai_usage_data_from_provider_report(report: &ProviderUsage) -> OpenAIUsageData {
     let mut data = classify_openai_limits(&report.limits);
     data.hard_limit_reached = report.hard_limit_reached;
-    data.openai_reset_credits = if report.error.is_none() {
-        report.openai_reset_credits.clone()
-    } else {
-        None
-    };
+    if report.error.is_none() {
+        data.openai_credits = report.openai_credits.clone();
+        data.openai_reset_credits = report.openai_reset_credits.clone();
+    }
     data.fetched_at = Some(Instant::now());
     data.last_error = report.error.clone();
     data
@@ -898,13 +888,16 @@ pub(super) fn provider_report_from_openai_usage_data(
     ProviderUsage {
         provider_name: display_name,
         limits,
-        extra_info: Vec::new(),
         hard_limit_reached: data.hard_limit_reached,
+        // Transport failures can reuse old window data. Never present an expired
+        // balance as a fresh reading, or refresh the observation time on cache hits.
+        openai_credits: if data.is_stale() {
+            None
+        } else {
+            data.openai_credits.clone()
+        },
         openai_reset_credits: data.openai_reset_credits.clone(),
-        anthropic_limit_reset: None,
-        error: None,
-        oauth_source_key: None,
-        last_used_unix_secs: None,
+        ..ProviderUsage::default()
     }
 }
 

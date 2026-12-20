@@ -100,8 +100,10 @@ impl PreparedInput {
 // low enough to avoid multi-megabyte submit-path hangs while allowing very large logs.
 pub(super) const MAX_SUBMITTED_TEXT_BYTES: usize = 3 * 1024 * 1024;
 
+const READING_CLIPBOARD: &str = "Reading clipboard...";
+
 pub(super) fn paste_from_clipboard(app: &mut App) {
-    app.set_status_notice("Reading clipboard...");
+    app.set_status_notice(READING_CLIPBOARD);
     spawn_clipboard_paste(app, ClipboardPasteKind::Smart);
 }
 
@@ -114,7 +116,8 @@ fn is_clipboard_paste_shortcut(code: KeyCode, modifiers: KeyModifiers) -> bool {
 
 fn active_clipboard_session_id(app: &App) -> String {
     app.active_client_session_id()
-        .unwrap_or(app.session.id.as_str())
+        .or(app.resume_session_id.as_deref())
+        .unwrap_or(&app.remote_client_instance_id)
         .to_string()
 }
 
@@ -132,16 +135,15 @@ fn publish_clipboard_result(
 
 fn spawn_clipboard_paste(app: &App, kind: ClipboardPasteKind) {
     let session_id = active_clipboard_session_id(app);
-    let task_kind = kind.clone();
     spawn_blocking_or_thread(move || {
         let started = std::time::Instant::now();
-        let content = read_clipboard_for_paste(&task_kind);
+        let content = read_clipboard_for_paste(&kind);
         crate::logging::info(&format!(
             "clipboard_paste: read {:?} in {}ms",
             std::mem::discriminant(&content),
             started.elapsed().as_millis()
         ));
-        publish_clipboard_result(session_id, task_kind, content);
+        publish_clipboard_result(session_id, kind, content);
     });
 }
 
@@ -450,6 +452,13 @@ pub(super) fn parse_dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
 }
 
 pub(super) fn handle_text_paste(app: &mut App, text: String) {
+    if app.pending_login.is_none()
+        && app.input.trim().is_empty()
+        && let Some(warning) = crate::provider_catalog::chat_key_warning(&text)
+    {
+        app.reject_chat_key(warning);
+        return;
+    }
     crate::logging::info(&format!(
         "Text paste: {} chars, {} lines",
         text.len(),
@@ -514,7 +523,12 @@ impl App {
         &mut self,
         result: ClipboardPasteCompleted,
     ) -> bool {
-        if self.active_client_session_id() != Some(result.session_id.as_str()) {
+        // An unassigned client has no server ID yet. Its private startup
+        // target stays valid across the first attach, not a session switch.
+        let startup = self.is_remote
+            && self.accept_startup_pastes
+            && result.session_id == self.remote_client_instance_id;
+        if !startup && active_clipboard_session_id(self) != result.session_id {
             return false;
         }
 
@@ -524,47 +538,41 @@ impl App {
                 base64_data,
             } => {
                 attach_image(self, media_type, base64_data);
-                true
             }
             ClipboardPasteContent::Text(text) => {
+                if matches!(&self.status_notice, Some((notice, _)) if notice == READING_CLIPBOARD) {
+                    self.status_notice = None;
+                }
                 if let Some(drop) = DroppedFiles::parse(&text, self.pending_images.len()) {
                     drop.insert(self);
                 } else {
                     handle_text_paste(self, text);
                 }
-                true
             }
-            ClipboardPasteContent::Empty => {
-                match result.kind {
-                    ClipboardPasteKind::Smart => {
-                        self.set_status_notice("No text or image in clipboard");
-                    }
-                    ClipboardPasteKind::ImageOnly => {
-                        self.set_status_notice("No image in clipboard")
-                    }
-                    ClipboardPasteKind::ImageUrl { fallback_text } => {
-                        if let Some(text) = fallback_text {
-                            handle_text_paste(self, text);
-                        } else {
-                            self.set_status_notice("Failed to download image");
-                        }
+            ClipboardPasteContent::Empty => match result.kind {
+                ClipboardPasteKind::Smart => {
+                    self.set_status_notice("No text or image in clipboard");
+                }
+                ClipboardPasteKind::ImageOnly => self.set_status_notice("No image in clipboard"),
+                ClipboardPasteKind::ImageUrl { fallback_text } => {
+                    if let Some(text) = fallback_text {
+                        handle_text_paste(self, text);
+                    } else {
+                        self.set_status_notice("Failed to download image");
                     }
                 }
-                true
-            }
+            },
             ClipboardPasteContent::Error(message) => {
+                self.set_status_notice(message);
                 if let ClipboardPasteKind::ImageUrl {
                     fallback_text: Some(text),
                 } = result.kind
                 {
-                    self.set_status_notice(message);
                     handle_text_paste(self, text);
-                } else {
-                    self.set_status_notice(message);
                 }
-                true
             }
         }
+        true
     }
 }
 
@@ -1468,6 +1476,10 @@ impl App {
             // campaign ownership is migrated as well.
             return self.schedule_overnight_poke_followup_if_needed();
         }
+        if self.poke_timing.guard.stopped(&self.session.messages) {
+            self.push_display_message(DisplayMessage::system(crate::todo::TOOL_FREE_POKE_NOTICE));
+            return false;
+        }
         self.schedule_auto_poke_followup_after_response(final_response_delivered)
             || (!self.all_open_todos_are_paused()
                 && self.schedule_overnight_poke_followup_if_needed())
@@ -1817,10 +1829,7 @@ impl App {
         self.push_display_message(DisplayMessage::system(
             crate::todo::followup::incomplete_poke_notice(incomplete.len()),
         ));
-        // Auto-poke previously had no log trail, so a continuation that was
-        // queued but never dispatched looked identical in the logs to a silent
-        // model. Emit a decision line on every arm so the queue -> send handoff
-        // can be correlated with "Sending queued continuation message".
+        // Match this decision with the queued continuation dispatch in the log.
         crate::logging::info(&format!(
             "AUTO_POKE_DECISION action=queue_continuation incomplete={} queued_before={} is_processing={} pending_turn={}",
             incomplete.len(),
@@ -1866,6 +1875,7 @@ impl App {
             self.push_display_message(DisplayMessage::user(text.to_string()));
             return;
         }
+        self.start_poke_request();
         let notice = crate::todo::auto_poke_display_summary(text)
             .map(str::to_string)
             .unwrap_or_else(|| {
@@ -2019,11 +2029,7 @@ pub(super) fn route_prompt_to_new_session_local(app: &mut App) -> bool {
 }
 
 pub(super) fn handle_alternate_enter(app: &mut App) {
-    if app.pending_login.is_some() {
-        app.submit_input();
-        return;
-    }
-    if try_queue_command(app) {
+    if app.intercept_login_or_chat_key() || try_queue_command(app) {
         return;
     }
 
@@ -2887,8 +2893,7 @@ pub(super) fn handle_global_control_shortcuts(
 }
 
 pub(super) fn handle_enter(app: &mut App) -> bool {
-    if app.pending_login.is_some() {
-        app.submit_input();
+    if app.intercept_login_or_chat_key() {
         return true;
     }
     promote_dropped_images(app);
@@ -3673,6 +3678,8 @@ impl App {
     /// discarded. Render-only resets intentionally preserve these counters,
     /// so full session clears must call this separately.
     pub(super) fn clear_live_usage_state(&mut self) {
+        self.cost = Default::default();
+        self.streaming.response_output.reset();
         self.streaming.streaming_input_tokens = 0;
         self.streaming.streaming_output_tokens = 0;
         self.streaming.streaming_cache_read_tokens = None;
@@ -3693,6 +3700,7 @@ impl App {
     /// disappear or the replay would render duplicated output.
     pub(super) fn rollback_streaming_attempt(&mut self) {
         self.streaming.response_output.reset();
+        self.mark_stream_usage_call_boundary();
         self.stream_buffer.clear();
         self.clear_streaming_render_state();
         self.streaming_tool_calls.clear();
@@ -3780,6 +3788,8 @@ impl App {
         output_tokens: u64,
         call_output_tokens_seen: &mut u64,
     ) {
+        // A cumulative provider snapshot replaces the preview.
+        self.streaming.response_output.unreported_bytes = 0;
         let delta = if output_tokens >= *call_output_tokens_seen {
             output_tokens - *call_output_tokens_seen
         } else {
@@ -3798,10 +3808,14 @@ impl App {
 
     /// Submit input - just sets up message and flags, processing happens in next loop iteration
     pub(super) fn submit_input(&mut self) {
-        let command = expand_paste_placeholders(self, &self.input)
-            .trim()
-            .to_string();
-        if !super::commands_cloud::check_cloud_handoff_input(self, &command) {
+        let command = expand_paste_placeholders(self, &self.input);
+        if self.pending_login.is_none()
+            && let Some(warning) = crate::provider_catalog::chat_key_warning(&command)
+        {
+            self.reject_chat_key(warning);
+            return;
+        }
+        if !super::commands_cloud::check_cloud_handoff_input(self, command.trim()) {
             return;
         }
         if self.cloud_handoff_blocks_work()
@@ -4077,7 +4091,7 @@ impl App {
         self.streaming.streaming_tps_observed_output_tokens = 0;
         self.streaming.streaming_tps_observed_elapsed = Duration::ZERO;
         self.processing_started = Some(Instant::now());
-        self.visible_turn_started = Some(Instant::now());
+        self.start_visible_turn();
         self.pending_turn = true;
     }
 
@@ -4157,13 +4171,7 @@ impl App {
             self.streaming.streaming_tps_observed_output_tokens = 0;
             self.streaming.streaming_tps_observed_elapsed = Duration::ZERO;
             self.processing_started = Some(Instant::now());
-            if has_combined {
-                if preserve_visible_turn {
-                    self.visible_turn_started.get_or_insert_with(Instant::now);
-                } else {
-                    self.visible_turn_started = Some(Instant::now());
-                }
-            }
+            self.start_queued_turn_timing(&messages);
             self.is_processing = true;
             self.status = ProcessingStatus::Sending;
 
