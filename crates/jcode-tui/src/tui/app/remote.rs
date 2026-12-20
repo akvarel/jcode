@@ -538,9 +538,9 @@ pub(super) async fn dispatch_due_remote_retry(
     remote: &mut RemoteConnection,
 ) -> bool {
     // The remote loop probes on both hints and timeout, alongside input.
-    if !app
+    if app
         .rate_limit_reset
-        .is_some_and(|deadline| Instant::now() >= deadline)
+        .is_none_or(|deadline| Instant::now() < deadline)
         || app.held_network_deadline().is_some()
     {
         return false;
