@@ -9,7 +9,21 @@ async fn idle_plan_watchdog_resumes_answered_session_without_user_prompt() {
     let _wake_mode = ScopedEnvVar::set("JCODE_WAKE_MODE", "internal");
     let provider = Arc::new(StreamingMockProvider::default());
     for index in 0..=3 {
+        // A recovery campaign can reach the policy's diagnostic turn only
+        // when its earlier continuations attempt work rather than just talk.
+        let tool_use_id = format!("watchdog-read-{index}");
         provider.queue_response(vec![
+            StreamEvent::ToolUseStart {
+                id: tool_use_id.clone(),
+                name: "read".into(),
+            },
+            StreamEvent::ToolInputDelta("{}".into()),
+            StreamEvent::ToolUseEnd,
+            StreamEvent::ToolResult {
+                tool_use_id,
+                content: "The plan remains unchanged.".into(),
+                is_error: false,
+            },
             StreamEvent::TextDelta(
                 if index == 3 {
                     "Alternative attempted."
