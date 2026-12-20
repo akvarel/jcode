@@ -99,11 +99,11 @@ async fn bounded_json(mut response: reqwest::Response) -> Option<serde_json::Val
     match serde_json::from_slice(&bytes) {
         Ok(value) => Some(value),
         Err(error) => {
-            tracing::debug!(
-                line = error.line(),
-                column = error.column(),
-                "Malformed mobile gateway response"
-            );
+            super::oplog::log(format!(
+                "Malformed mobile gateway response at line {}, column {}",
+                error.line(),
+                error.column(),
+            ));
             None
         }
     }
