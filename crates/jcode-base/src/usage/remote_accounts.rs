@@ -14,9 +14,6 @@ struct RemoteAccounts {
 
 static REMOTE: OnceLock<Mutex<RemoteAccounts>> = OnceLock::new();
 
-#[cfg(test)]
-pub(crate) use tests::TestRemoteUsageGuard;
-
 fn try_remote_lock(
     mutex: &Mutex<RemoteAccounts>,
 ) -> Option<std::sync::MutexGuard<'_, RemoteAccounts>> {
@@ -219,10 +216,10 @@ mod tests {
     use super::*;
 
     /// Restore the exact prior mode after a test that enables daemon-only reads.
-    pub(crate) struct TestRemoteUsageGuard(RemoteAccounts);
+    struct TestRemoteUsageGuard(RemoteAccounts);
 
     impl TestRemoteUsageGuard {
-        pub(crate) fn new() -> Self {
+        fn new() -> Self {
             Self(std::mem::take(
                 &mut *REMOTE.get_or_init(Mutex::default).lock().unwrap(),
             ))

@@ -313,10 +313,10 @@ fn anthropic_known_exhausted(data: &UsageData) -> bool {
 pub(super) fn openai_limit_enforced(data: &OpenAIUsageData) -> bool {
     data.hard_limit_reached
         && data.last_error.is_none()
-        && !data
+        && data
             .openai_reset_credits
             .as_ref()
-            .is_some_and(|credits| credits.ordinary_usage_allowed == Some(true))
+            .is_none_or(|credits| credits.ordinary_usage_allowed != Some(true))
 }
 
 pub(super) fn openai_exhaustion_reset(data: &OpenAIUsageData) -> Option<u64> {
