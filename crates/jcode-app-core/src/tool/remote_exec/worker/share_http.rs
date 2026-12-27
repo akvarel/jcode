@@ -158,7 +158,7 @@ async fn upgraded(response: Response) -> Result<Upgraded, Failure> {
     expect(&response, StatusCode::SWITCHING_PROTOCOLS)?;
     let mut protocol = response.headers().get_all(UPGRADE).iter();
     let mut connection = response.headers().get_all(CONNECTION).iter();
-    if !protocol.next().is_some_and(|v| v == MOBILE_DEVICE_PROTOCOL)
+    if protocol.next().is_none_or(|v| v != MOBILE_DEVICE_PROTOCOL)
         || protocol.next().is_some()
         || !connection
             .next()

@@ -158,7 +158,7 @@ fn recursive_search<'a>(
         has_path = true;
         state |= is_target(word);
     }
-    recursive && (state || (!has_path && !(rg && piped) && is_target(".")))
+    recursive && (state || (!(has_path || rg && piped) && is_target(".")))
 }
 
 #[cfg(test)]

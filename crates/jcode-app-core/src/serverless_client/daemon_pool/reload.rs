@@ -50,9 +50,9 @@ fn predecessor(socket: &Path) -> Option<(String, &'static Predecessor)> {
     let tenant = optional_serverless_env(SERVERLESS_TENANT_ENV)?;
     let grant = optional_serverless_env(SERVERLESS_GRANT_ENV)?;
     if !matches!(native.as_str(), "anthropic" | "openai")
-        || !grant
+        || grant
             .rsplit_once('.')
-            .is_some_and(|(_, signature)| !signature.is_empty())
+            .is_none_or(|(_, signature)| signature.is_empty())
         || credential_lifecycle::expiry(&grant, &tenant, &native).is_none()
     {
         return None;
