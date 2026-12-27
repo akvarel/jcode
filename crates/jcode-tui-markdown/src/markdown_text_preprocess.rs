@@ -41,19 +41,19 @@ pub(crate) fn escape_currency_dollars(text: &str) -> Cow<'_, str> {
                     inline_code_len = 0;
                 }
             }
-            b'$' if !in_code_fence && inline_code_len == 0 => {
-                // Consume display-math pairs together, even in a run of dollars.
-                if bytes.next_if(|&(_, b)| b == b'$').is_none()
-                    && bytes.peek().is_some_and(|(_, b)| b.is_ascii_digit())
-                    && text[..i].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0
-                {
-                    if copied == 0 {
-                        out.reserve(text.len() + 16);
-                    }
-                    out.push_str(&text[copied..i]);
-                    out.push_str("\\$");
-                    copied = i + 1;
+            // Consume display-math pairs together, even in a run of dollars.
+            b'$' if !in_code_fence
+                && inline_code_len == 0
+                && bytes.next_if(|&(_, b)| b == b'$').is_none()
+                && bytes.peek().is_some_and(|(_, b)| b.is_ascii_digit())
+                && text[..i].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0 =>
+            {
+                if copied == 0 {
+                    out.reserve(text.len() + 16);
                 }
+                out.push_str(&text[copied..i]);
+                out.push_str("\\$");
+                copied = i + 1;
             }
             _ => {}
         }
