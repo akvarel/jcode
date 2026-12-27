@@ -113,14 +113,7 @@ impl App {
                 content,
             );
         } else {
-            self.push_display_message(DisplayMessage {
-                role: "system".to_string(),
-                content,
-                tool_calls: Vec::new(),
-                duration_secs: None,
-                title: Some("Connection".to_string()),
-                tool_data: None,
-            });
+            self.push_display_message(DisplayMessage::system(content).with_title("Connection"));
         }
         true
     }
@@ -358,6 +351,7 @@ impl App {
             timed_loop: None,
             overnight_auto_poke: None,
             pending_provider_failover: None,
+            hosted_failover_source: None,
             automatic_failover_targets: Vec::new(),
             automatic_failover_stopped: false,
             pending_fallback_offer: None,
@@ -632,6 +626,8 @@ impl App {
             scroll_bookmark: None,
             typing_scroll_lock: false,
             stashed_input: None,
+            hosted_drafts: Vec::new(),
+            reload_input_unclassified: false,
             input_undo_stack: Vec::new(),
             input_typing_undo: None,
             history_draft: None,
@@ -903,6 +899,7 @@ impl App {
             timed_loop: None,
             overnight_auto_poke: None,
             pending_provider_failover: None,
+            hosted_failover_source: None,
             automatic_failover_targets: Vec::new(),
             automatic_failover_stopped: false,
             pending_fallback_offer: None,
@@ -1177,6 +1174,8 @@ impl App {
             scroll_bookmark: None,
             typing_scroll_lock: false,
             stashed_input: None,
+            hosted_drafts: Vec::new(),
+            reload_input_unclassified: false,
             input_undo_stack: Vec::new(),
             input_typing_undo: None,
             history_draft: None,

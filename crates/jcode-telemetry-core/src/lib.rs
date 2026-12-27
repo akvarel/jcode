@@ -210,7 +210,7 @@ struct TurnTelemetry {
     output_tokens: u64,
     cache_read_input_tokens: u64,
     cache_creation_input_tokens: u64,
-    total_tokens: u64,
+    total_tokens: Option<u64>,
     feature_memory_used: bool,
     feature_swarm_used: bool,
     feature_web_used: bool,
@@ -276,7 +276,7 @@ struct SessionTelemetry {
     output_tokens: u64,
     cache_read_input_tokens: u64,
     cache_creation_input_tokens: u64,
-    total_tokens: u64,
+    total_tokens: Option<u64>,
     feature_memory_used: bool,
     feature_swarm_used: bool,
     feature_web_used: bool,
@@ -393,7 +393,7 @@ impl TurnTelemetry {
             output_tokens: 0,
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
-            total_tokens: 0,
+            total_tokens: Some(0),
             feature_memory_used: false,
             feature_swarm_used: false,
             feature_web_used: false,
@@ -518,8 +518,10 @@ pub fn set_usage_telemetry_enabled(enabled: bool) -> bool {
     };
     if enabled {
         #[cfg(not(test))]
-        if path.exists() || opt_out_forced_by_env() {
-            usage_outbox::clear_pending();
+        if (path.exists() || opt_out_forced_by_env()) && !usage_outbox::clear_pending() {
+            // A long delivery can outlast both bounded lock waits. Never
+            // re-enable replay until the opted-out backlog has been cleared.
+            return false;
         }
         match std::fs::remove_file(&path) {
             Ok(()) => true,
@@ -1106,7 +1108,7 @@ fn telemetry_http_client() -> Option<&'static reqwest::blocking::Client> {
 
 #[cfg(not(test))]
 fn post_payload(payload: serde_json::Value, timeout: Duration) -> bool {
-    if payload["event"] == "usage_report" && !is_enabled() {
+    if payload["event"] == "usage_report" && !usage_outbox::may_attempt(&payload) {
         return false;
     }
     // Spend delivery must survive an unrelated activity event tripping the
@@ -1429,18 +1431,6 @@ fn session_has_meaningful_activity(state: &SessionTelemetry, errors: &ErrorCount
         || has_any_errors(errors)
 }
 
-fn emit_turn_end_event(event: TurnEndEvent, mode: DeliveryMode) -> bool {
-    logging::debug(&format!(
-        "emitting telemetry turn_end turn_index={} reason={}",
-        event.turn_index, event.turn_end_reason
-    ));
-    match serde_json::to_value(&event) {
-        Ok(payload) => return send_payload(payload, mode),
-        Err(err) => logging::error(&format!("failed to serialize telemetry turn_end: {err}")),
-    }
-    false
-}
-
 fn finalize_current_turn(
     id: &str,
     state: &mut SessionTelemetry,
@@ -1535,7 +1525,7 @@ fn finalize_current_turn(
         output_tokens: turn.output_tokens,
         cache_read_input_tokens: turn.cache_read_input_tokens,
         cache_creation_input_tokens: turn.cache_creation_input_tokens,
-        total_tokens: turn.total_tokens,
+        total_tokens: turn.total_tokens.unwrap_or(0),
         feature_memory_used: turn.feature_memory_used,
         feature_swarm_used: turn.feature_swarm_used,
         feature_web_used: turn.feature_web_used,
@@ -1583,7 +1573,7 @@ fn finalize_current_turn(
         is_ci: ci,
         ran_from_cargo: from_cargo,
     };
-    let _ = emit_turn_end_event(event, mode);
+    lifecycle::emit_turn_end_event(event, turn.total_tokens.is_some(), mode);
 }
 
 fn maybe_emit_session_start() {
@@ -1923,7 +1913,7 @@ fn begin_session_with_mode(
         output_tokens: 0,
         cache_read_input_tokens: 0,
         cache_creation_input_tokens: 0,
-        total_tokens: 0,
+        total_tokens: Some(0),
         feature_memory_used: false,
         feature_swarm_used: false,
         feature_web_used: false,
@@ -2039,6 +2029,19 @@ fn begin_session_with_mode(
 }
 
 pub fn record_turn() {
+    // Short `jcode run` invocations can exit before the background worker starts.
+    record_turn_with_first_prompt_mode(DeliveryMode::Blocking(BLOCKING_FIRST_PROMPT_TIMEOUT));
+}
+
+/// Update turn state synchronously, but never delay a streaming relay request
+/// waiting for the first prompt's telemetry upload.
+pub fn record_relay_turn() {
+    if is_enabled() {
+        record_turn_with_first_prompt_mode(DeliveryMode::Background);
+    }
+}
+
+fn record_turn_with_first_prompt_mode(first_prompt_mode: DeliveryMode) {
     let id = get_or_create_id();
     let mut prompt_event = None;
     let mut first_prompt = false;
@@ -2089,10 +2092,7 @@ pub fn record_turn() {
     }
     if let Some(payload) = prompt_event {
         let mode = if first_prompt {
-            // Short `jcode run` invocations can exit before the background
-            // worker starts. Bound the first prompt's delivery so every active
-            // installation has an immediate durable activity anchor.
-            DeliveryMode::Blocking(BLOCKING_FIRST_PROMPT_TIMEOUT)
+            first_prompt_mode
         } else {
             DeliveryMode::Background
         };
@@ -2247,7 +2247,7 @@ pub fn record_provider_usage_with_model_attribution(
     requested_model: &str,
     resolved_model: Option<&str>,
     source: UsageSource,
-    usage: ProviderUsage,
+    usage: impl Into<[Option<u64>; 4]>,
 ) {
     record_response_usage(
         session_id,
@@ -2262,18 +2262,31 @@ pub fn record_provider_usage_with_model_attribution(
 
 /// The request identity stays `worker` on reverse inference. Only the native
 /// layout travels with its counters, not the endpoint or billing credential.
+/// Pass partial counters as `[input, output, read, write]`. A `ProviderUsage`
+/// supplies measured input and output, including when either is zero.
 pub fn record_response_usage(
     session_id: Option<&str>,
     provider: &str,
     requested_model: &str,
     resolved_model: Option<&str>,
     source: UsageSource,
-    usage: ProviderUsage,
+    usage: impl Into<[Option<u64>; 4]>,
     includes_cache: Option<bool>,
 ) {
-    if !is_enabled() || usage.is_zero() {
+    if !is_enabled() || provider == "serverless" {
         return;
     }
+    let Some(usage) = ProviderUsage::normalized(usage.into(), provider, includes_cache) else {
+        return;
+    };
+    // Do not enqueue a report the Worker can never acknowledge. Match
+    // MAX_USAGE_TOKENS_PER_REPORT on the server.
+    let Some(total_tokens) = usage
+        .total_tokens()
+        .filter(|n| (1..=50_000_000).contains(n))
+    else {
+        return;
+    };
     let Some(id) = get_or_create_id() else {
         return;
     };
@@ -2287,7 +2300,6 @@ pub fn record_response_usage(
                 .and_then(|guard| guard.as_ref().map(|state| state.session_id.clone()))
         })
         .unwrap_or_default();
-    let usage = usage.normalized(provider, includes_cache);
     let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
     let cache_creation = usage.cache_creation_input_tokens.unwrap_or(0);
     let requested_model = sanitize_telemetry_label(requested_model);
@@ -2318,7 +2330,7 @@ pub fn record_response_usage(
         output_tokens: usage.output_tokens,
         cache_read_input_tokens: cache_read,
         cache_creation_input_tokens: cache_creation,
-        total_tokens: usage.total_tokens(),
+        total_tokens,
         responses: 1,
         schema_version,
         build_channel,
@@ -2341,6 +2353,9 @@ pub fn record_simple_completion_usage(
     usage: jcode_provider_core::SimpleCompletionUsage,
 ) {
     record_simple_completion_attempts(session_id, provider, model, source, &usage);
+    if source == UsageSource::Agent && usage.is_empty() {
+        ProviderUsage::record_observation(provider, usage.counters(), usage.input_includes_cache);
+    }
 }
 
 // Each response needs its own attribution and cache normalization. A rollback
@@ -2354,15 +2369,11 @@ fn record_simple_completion_attempts(
 ) {
     for attempt in usage.measured_attempts() {
         let provider = attempt.request_provider.as_deref().unwrap_or(provider);
-        let counts = ProviderUsage::from(attempt.counters());
+        let counters = attempt.counters();
         // The inline TUI owns its agent stream. Sidecar and compaction
         // reports are independent and must not become foreground turns.
         if source == UsageSource::Agent {
-            counts.record_session(provider, attempt.input_includes_cache);
-        }
-        // The gateway agent already emitted each real provider response.
-        if provider == "serverless" {
-            continue;
+            ProviderUsage::record_observation(provider, counters, attempt.input_includes_cache);
         }
         record_response_usage(
             session_id,
@@ -2370,7 +2381,7 @@ fn record_simple_completion_attempts(
             attempt.requested_model.as_deref().unwrap_or(model),
             attempt.resolved_model.as_deref(),
             source,
-            counts,
+            counters,
             attempt.input_includes_cache,
         );
     }

@@ -82,11 +82,7 @@ impl Agent {
             }
             self.bind_provider_workspace();
             let (tools, split_prompt, messages) = if self.provider.owns_agent_loop() {
-                (
-                    Vec::new(),
-                    self.native_agent_system_prompt(),
-                    self.native_agent_messages(),
-                )
+                self.native_agent_request()
             } else {
                 // Start provider transport setup before deriving and potentially
                 // compacting the request history. This is the first point where the
@@ -217,17 +213,22 @@ impl Agent {
             self.provider.set_session_id(&self.session.id);
             self.provider
                 .set_soft_interrupt_queue(self.soft_interrupt_queue());
-            let mut usage = AttemptUsage::for_provider(self.provider.as_ref());
+            let mut usage = AttemptUsage::for_agent(self);
+            let hosted = crate::serverless_client::continuity::Tracking::new(
+                &self.session,
+                self.provider.name(),
+                lease.hosted.as_ref(),
+            )?;
             let completion = tokio::select! {
                 biased;
                 _ = self.graceful_shutdown.notified() => break 'turn_loop,
-                result = self.provider.complete_split(
+                result = hosted.bind(self.provider.complete_split(
                     send_messages,
                     &tools,
                     &split_prompt.static_part,
                     &split_prompt.dynamic_part,
                     self.provider_session_id.as_deref(),
-                ) => result,
+                )) => result,
             };
             self.sync_bound_account_route();
             let mut stream = match completion {
@@ -308,8 +309,8 @@ impl Agent {
             let provider_name = self.provider.name().to_string();
             let store_reasoning_content =
                 crate::provider::stores_reasoning_content_for_context(&provider_name);
-            let mut reasoning_content = String::new();
-            let mut reasoning_signature = String::new();
+            let mut reasoning =
+                crate::message::StreamedReasoning::new(&provider_name, store_reasoning_content);
             // Provider-executed tool items (e.g. native web search), stored
             // verbatim at their position in the response for exact replay.
             let mut provider_native_items =
@@ -333,6 +334,7 @@ impl Agent {
                     &mut text_content,
                     &mut tool_calls,
                     &mut sdk_tool_results,
+                    None,
                 ) {
                     Ok(event) => event,
                     Err(e) if self.provider.owns_agent_loop() => {
@@ -395,7 +397,9 @@ impl Agent {
                 };
 
                 receipts.observe(&event, saw_message_end)?;
-                if let Some(status) = status {
+                if let Some(status) = status
+                    && !matches!(event, StreamEvent::TokenUsage { .. })
+                {
                     status.observe(&event);
                 }
                 executed_native_tool |= crate::network_retry::stream_event_commits_work(&event);
@@ -416,14 +420,13 @@ impl Agent {
                         }
                         // Always capture reasoning text so it can be persisted as a
                         // history-only trace, regardless of provider replay support.
-                        reasoning_content.push_str(&thinking_text);
+                        reasoning.push_text(&thinking_text);
                     }
                     StreamEvent::ThinkingSignatureDelta(signature) => {
-                        if store_reasoning_content {
-                            reasoning_signature.push_str(&signature);
-                        }
+                        reasoning.push_signature(&signature);
                     }
                     StreamEvent::ThinkingEnd => {
+                        reasoning.end_block(text_content.len(), &mut provider_native_items);
                         // Don't print here - ThinkingDone has accurate timing
                         _thinking_start = None;
                     }
@@ -572,6 +575,7 @@ impl Agent {
                             &mut text_content,
                             &mut tool_calls,
                             &mut sdk_tool_results,
+                            None,
                         )?;
                     }
                     StreamEvent::GeneratedImage {
@@ -630,21 +634,26 @@ impl Agent {
                         cache_creation_input_tokens,
                     } => {
                         let accepted = usage.observe(
-                            self,
                             &mut usage_recorder,
                             input_tokens,
                             output_tokens,
                             cache_read_input_tokens,
                             cache_creation_input_tokens,
                         );
+                        if accepted && let Some(status) = status {
+                            let [input, output, ..] = usage.counters();
+                            status.usage(
+                                usage.prompt_tokens.or(input),
+                                output,
+                                usage.pricing()
+                                    == Some(crate::protocol::UsagePricingStatus::Partial),
+                                usage.mirror,
+                            );
+                        }
                         if accepted && trace {
-                            let [input, output, read, write] = usage.counters();
+                            let [input, output, read, write] = usage.counter_labels();
                             eprintln!(
-                                "[trace] token_usage input={} output={} cache_read={} cache_write={}",
-                                input.unwrap_or(0),
-                                output.unwrap_or(0),
-                                read.unwrap_or(0),
-                                write.unwrap_or(0)
+                                "[trace] token_usage input={input} output={output} cache_read={read} cache_write={write}"
                             );
                         }
                     }
@@ -659,9 +668,15 @@ impl Agent {
                         content,
                         display_role,
                         client_ids,
+                        local_attachments,
                     } => {
-                        let event =
-                            self.record_relayed_soft_interrupt(content, display_role, client_ids);
+                        let event = self.record_relayed_soft_interrupt(
+                            &hosted,
+                            content,
+                            display_role,
+                            client_ids,
+                            local_attachments.0,
+                        );
                         if print_output
                             && let ServerEvent::SoftInterruptInjected {
                                 content,
@@ -696,14 +711,17 @@ impl Agent {
                     // non-interactive loop has no attached header to refresh.
                     StreamEvent::CacheObservation(_)
                     | StreamEvent::CacheWriteTtls(_)
-                    | StreamEvent::ServingAccount { .. }
-                    | StreamEvent::ServingRoute { .. } => {}
+                    | StreamEvent::ServingAccount { .. } => {}
+                    StreamEvent::ServingRoute { model, auth_method } => {
+                        usage.observe_mobile_model(&model, Some(auth_method));
+                    }
                     StreamEvent::ServiceTier { tier, .. } => {
                         if trace {
                             eprintln!("[trace] provider_service_tier={tier}");
                         }
                     }
                     StreamEvent::ResolvedModel { model } => {
+                        usage.observe_mobile_model(&model, None);
                         usage_recorder.resolve_model(model);
                     }
                     StreamEvent::RetryRollback { attempt, max } => {
@@ -733,8 +751,7 @@ impl Agent {
                         streaming_tools.clear();
                         sdk_tool_results.clear();
                         generated_image_contexts.clear();
-                        reasoning_content.clear();
-                        reasoning_signature.clear();
+                        reasoning.clear();
                         provider_native_items.clear();
                         openai_native_compaction = None;
                         saw_message_end = false;
@@ -889,7 +906,12 @@ impl Agent {
                 );
                 continue 'turn_loop;
             }
-            self.checkpoint_receipts(&mut text_content, &mut tool_calls, &mut sdk_tool_results)?;
+            self.checkpoint_receipts(
+                &mut text_content,
+                &mut tool_calls,
+                &mut sdk_tool_results,
+                None,
+            )?;
             if self.is_graceful_shutdown() {
                 break 'turn_loop;
             }
@@ -905,39 +927,16 @@ impl Agent {
             context_limit_retries = 0;
             network_recovery.record_success();
 
-            let api_elapsed = api_start.elapsed();
-            let [
-                usage_input,
-                usage_output,
-                usage_cache_read,
-                usage_cache_creation,
-            ] = usage.counters();
-            logging::info(&format!(
-                "API call complete in {:.2}s (input={} output={} cache_read={} cache_write={})",
-                api_elapsed.as_secs_f64(),
-                usage_input.unwrap_or(0),
-                usage_output.unwrap_or(0),
-                usage_cache_read.unwrap_or(0),
-                usage_cache_creation.unwrap_or(0),
-            ));
-            log_agent_provider_stream_lifecycle(
-                logging::LogLevel::Info,
+            let api_elapsed = usage.log_complete(
                 self,
-                "stream_complete",
                 api_start,
                 vec![
                     ("mode", "blocking".to_string()),
                     ("saw_message_end", saw_message_end.to_string()),
-                    ("input_tokens", usage_input.unwrap_or(0).to_string()),
-                    ("output_tokens", usage_output.unwrap_or(0).to_string()),
-                    ("cache_read", usage_cache_read.unwrap_or(0).to_string()),
-                    ("cache_write", usage_cache_creation.unwrap_or(0).to_string()),
                 ],
             );
 
-            if !usage.is_empty() {
-                self.record_attempt_metrics(&usage).await;
-            }
+            self.record_attempt_metrics(&usage).await;
 
             if print_output && !usage.is_empty() {
                 print!("\n{}\n", usage.token_summary());
@@ -961,29 +960,27 @@ impl Agent {
                     cache_control: None,
                 });
             }
-            crate::message::push_reasoning_blocks(
-                &mut content_blocks,
-                &provider_name,
-                &reasoning_content,
-                Some(&reasoning_signature),
-                store_reasoning_content,
-            );
+            reasoning.append_remaining(&mut content_blocks);
             for tc in &tool_calls {
                 content_blocks.push(tc.to_tool_use_block());
             }
 
+            let hosted_reply = hosted.reply_id(&self.session)?;
             let assistant_message_id = if !content_blocks.is_empty() {
                 crate::telemetry::record_assistant_response();
                 let token_usage = self.stored_token_usage(&usage, api_elapsed);
                 let message_id =
                     self.add_message_ext(Role::Assistant, content_blocks, None, token_usage);
+                let message_id = hosted.bind_reply(&mut self.session, message_id, hosted_reply);
                 self.push_embedding_snapshot_if_semantic(&text_content);
                 self.session.save()?;
                 self.record_model_turn_usage(&usage_turn_id);
                 Some(message_id)
             } else {
+                self.session.record_omitted_response()?;
                 None
             };
+            hosted.delivered(&self.session);
 
             if let Some((encrypted_content, compacted_count)) = openai_native_compaction.take() {
                 let _ = self.apply_openai_native_compaction(encrypted_content, compacted_count)?;
@@ -1034,7 +1031,7 @@ impl Agent {
                 if let Some(notice) = Self::provider_guardrail_notice(
                     stop_reason.as_deref(),
                     visible_text_is_empty,
-                    !reasoning_content.trim().is_empty(),
+                    !reasoning.text().trim().is_empty(),
                 ) {
                     logging::warn(&format!(
                         "{}: turn ended with no visible output (stop_reason={:?})",

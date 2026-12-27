@@ -21,14 +21,18 @@ pub fn stored_token_usage(
     let partial = counters.input_tokens.is_none()
         || counters.output_tokens.is_none()
         || pricing == Some(UsagePricingStatus::Partial);
-    let elapsed_ms = elapsed.as_millis();
     Some(StoredTokenUsage {
         prompt_tokens: counters.input_tokens.and(prompt_tokens),
         input_tokens: counters.input_tokens.unwrap_or(0),
         output_tokens: counters.output_tokens.unwrap_or(0),
         cache_read_input_tokens: counters.cache_read_input_tokens,
         cache_creation_input_tokens: counters.cache_creation_input_tokens,
-        request_elapsed_ms: (elapsed_ms <= u128::from(u64::MAX)).then_some(elapsed_ms as u64),
+        // A mirror's elapsed time covers the remote loop, not this response.
+        // Omit an unrepresentable duration rather than truncating it.
+        request_elapsed_ms: match u64::try_from(elapsed.as_millis()) {
+            Ok(ms) if !response_only => Some(ms),
+            _ => None,
+        },
         partial,
         response_only,
         unpriced: !partial && pricing == Some(UsagePricingStatus::Unpriced),
@@ -40,9 +44,36 @@ pub fn stored_token_usage(
 }
 
 impl Session {
+    /// An accepted call can have no storable content. Record only the gap,
+    /// without creating an assistant message or changing another call's receipt.
+    pub fn record_omitted_response(&mut self) -> anyhow::Result<()> {
+        if let Some(last) = self.messages.last()
+            && self.omitted_response_after.insert(last.id.clone())
+        {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn has_omitted_response_after(&self, message_id: &str) -> bool {
+        self.omitted_response_after.contains(message_id)
+    }
+
+    /// The first response after `message_count` may have left no new row, so
+    /// include the preceding prompt. Ignore removed anchors until rewind undo.
+    pub fn has_omitted_response_since(&self, message_count: usize) -> bool {
+        !self.omitted_response_after.is_empty()
+            && self
+                .messages
+                .iter()
+                .skip(message_count.saturating_sub(1))
+                .any(|m| self.has_omitted_response_after(&m.id))
+    }
+
     pub fn token_usage_totals(&self) -> TokenUsageTotals {
         let mut totals = TokenUsageTotals {
             cache_prompt_tokens: Some(0),
+            partial: self.has_omitted_response_since(0),
             ..Default::default()
         };
         let mut cost = Some(0u64);
@@ -146,6 +177,24 @@ mod tests {
     }
 
     #[test]
+    fn elapsed_overflow_omits_only_the_duration() {
+        let counters = SimpleCompletionUsage {
+            input_tokens: Some(12),
+            output_tokens: Some(3),
+            ..Default::default()
+        };
+        for (elapsed, expected) in [
+            (Duration::from_millis(u64::MAX), Some(u64::MAX)),
+            (Duration::MAX, None),
+        ] {
+            let stored = stored_token_usage(&counters, Some(12), elapsed, None, false).unwrap();
+            assert_eq!(stored.request_elapsed_ms, expected);
+            assert_eq!(stored.prompt_tokens, Some(12));
+            assert!(!stored.partial);
+        }
+    }
+
+    #[test]
     fn response_only_receipts_keep_observed_counts_but_not_complete_session_totals() {
         let store = |counters: &SimpleCompletionUsage, nanos| {
             stored_token_usage(
@@ -167,6 +216,7 @@ mod tests {
         for nanos in [0, 123] {
             let mirrored = store(&counters, nanos).unwrap();
             assert!(mirrored.response_only && !mirrored.partial);
+            assert_eq!(mirrored.request_elapsed_ms, None);
             assert_eq!(mirrored.metered_cost_nanos, Some(nanos));
             let mut session = Session::create_with_id("mirrored_receipt".into(), None, None);
             session.add_message_ext(Role::Assistant, vec![], None, Some(mirrored));

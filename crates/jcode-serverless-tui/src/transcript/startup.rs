@@ -21,8 +21,7 @@ pub(super) fn gateway_host(endpoint: &str) -> Option<&str> {
         .next()?;
     let host = match addr.rsplit_once(':') {
         Some((host, port)) if !addr.ends_with(']') => {
-            if !port.bytes().all(|c| c.is_ascii_digit())
-                || !port.parse::<u16>().is_ok_and(|port| port != 0)
+            if !port.bytes().all(|c| c.is_ascii_digit()) || !matches!(port.parse::<u16>(), Ok(1..))
             {
                 return None;
             }
@@ -62,8 +61,7 @@ const PROVIDERS: [&str; 4] = ["openai", "anthropic", "gemini", "openrouter"];
 fn slot_provider(slot: &str) -> Option<&'static str> {
     let provider = match slot.split_once('#') {
         Some((provider, n))
-            if n.bytes().all(|c| c.is_ascii_digit())
-                && n.parse::<u16>().is_ok_and(|slot| slot >= 2) =>
+            if n.bytes().all(|c| c.is_ascii_digit()) && matches!(n.parse::<u16>(), Ok(2..)) =>
         {
             provider
         }
@@ -122,6 +120,7 @@ fn served(key: &str) -> Option<(&'static str, Option<&'static str>)> {
         _ => return None,
     };
     let Ok(oauth) = account_oauth_mode(provider, key) else {
+        // An unrecognized credential cannot establish a replay login method.
         return None;
     };
     Some((provider, Some(if oauth { "oauth" } else { "api_key" })))

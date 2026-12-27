@@ -15,8 +15,10 @@ enum Mode {
 #[derive(Clone)]
 struct Script {
     mode: Mode,
+    provider_name: &'static str,
     events: Vec<StreamEvent>,
     sender: Option<NativeToolResultSender>,
+    cancel_at_wait: Option<futures::channel::mpsc::UnboundedSender<std::io::Result<Event>>>,
     requests: Arc<AtomicUsize>,
 }
 
@@ -24,8 +26,10 @@ impl Script {
     fn new(mode: Mode, events: Vec<StreamEvent>) -> Self {
         Self {
             mode,
+            provider_name: "inline-test",
             events,
             sender: None,
+            cancel_at_wait: None,
             requests: Arc::default(),
         }
     }
@@ -48,16 +52,38 @@ impl Provider for Script {
         } else {
             vec![StreamEvent::TextDelta("final".into()), end()]
         };
-        Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+        let keys = self.cancel_at_wait.clone();
+        Ok(Box::pin(futures::stream::iter(events.into_iter().map(
+            move |event| {
+                // Queue Escape while returning the triggering frame. wait_inline
+                // polls keys first, before any connectivity probe or tool work.
+                if let Some(keys) = &keys
+                    && matches!(
+                        event,
+                        StreamEvent::NativeToolCall { .. } | StreamEvent::Error { .. }
+                    )
+                {
+                    keys.unbounded_send(Ok(Event::Key(crossterm::event::KeyEvent::new(
+                        KeyCode::Esc,
+                        KeyModifiers::NONE,
+                    ))))
+                    .unwrap();
+                }
+                Ok(event)
+            },
+        ))))
     }
     fn name(&self) -> &str {
-        "inline-test"
+        self.provider_name
     }
     fn fork(&self) -> Arc<dyn Provider> {
         Arc::new(self.clone())
     }
     fn owns_agent_loop(&self) -> bool {
         self.mode == Mode::Owner
+    }
+    fn supports_compaction(&self) -> bool {
+        self.mode == Mode::Raw
     }
     fn relays_remote_agent_activity(&self) -> bool {
         self.mode == Mode::Relay
@@ -151,6 +177,70 @@ fn rollback() -> StreamEvent {
     StreamEvent::RetryRollback { attempt: 2, max: 3 }
 }
 
+#[path = "turn_usage_tests.rs"]
+mod usage;
+
+#[tokio::test]
+async fn inline_claude_keeps_signed_thinking_in_stream_order_after_rollback() -> Result<()> {
+    let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new()?;
+    let events = vec![
+        StreamEvent::ThinkingStart,
+        StreamEvent::ThinkingDelta("discarded".into()),
+        StreamEvent::ThinkingSignatureDelta("old".into()),
+        StreamEvent::ThinkingEnd,
+        StreamEvent::TextDelta("draft".into()),
+        rollback(),
+        StreamEvent::ThinkingStart,
+        StreamEvent::ThinkingDelta("first".into()),
+        StreamEvent::ThinkingSignatureDelta("a".into()),
+        StreamEvent::ThinkingEnd,
+        StreamEvent::TextDelta("café".into()),
+        StreamEvent::ThinkingStart,
+        StreamEvent::ThinkingDelta("second".into()),
+        StreamEvent::ThinkingSignatureDelta("b".into()),
+        StreamEvent::ThinkingEnd,
+        StreamEvent::TextDelta("answer".into()),
+        end(),
+    ];
+    let mut script = Script::new(Mode::Raw, events);
+    script.provider_name = "claude";
+    let (app, result) = run(&script, 0, 1).await;
+    result?;
+
+    let session = Session::load(&app.session.id)?;
+    let mut assistants = session
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::Assistant);
+    let assistant = assistants.next().expect("missing assistant response");
+    assert!(
+        assistants.next().is_none(),
+        "rolled-back response persisted"
+    );
+    assert_eq!(
+        assistant.content.as_slice(),
+        &[
+            ContentBlock::AnthropicThinking {
+                thinking: "first".into(),
+                signature: "a".into(),
+            },
+            ContentBlock::Text {
+                text: "café".into(),
+                cache_control: None,
+            },
+            ContentBlock::AnthropicThinking {
+                thinking: "second".into(),
+                signature: "b".into(),
+            },
+            ContentBlock::Text {
+                text: "answer".into(),
+                cache_control: None,
+            },
+        ]
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn receipt_history_inline_mirror_keeps_only_last_response_pricing() -> Result<()> {
     let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new()?;
@@ -185,10 +275,18 @@ async fn receipt_history_inline_mirror_keeps_only_last_response_pricing() -> Res
             .and_then(|m| m.token_usage.as_ref())
             .unwrap();
         assert!(usage.response_only);
+        assert_eq!(usage.request_elapsed_ms, None);
+        assert_eq!(app.compute_streaming_tps(), None);
         assert_eq!(usage.partial, partial);
         assert_eq!(usage.unpriced, unpriced);
         assert_eq!(usage.metered_cost_nanos, nanos);
         assert_eq!(usage.prompt_tokens, Some(240));
+        assert_eq!(
+            crate::session_telemetry::load_context(&session)
+                .unwrap()
+                .context_tokens,
+            240
+        );
         assert!(session.token_usage_totals().partial);
         assert_eq!(session.token_usage_totals().metered_cost_nanos, None);
         assert_eq!(app.cost.total_cost, 0.0);
@@ -197,6 +295,36 @@ async fn receipt_history_inline_mirror_keeps_only_last_response_pricing() -> Res
         app.restore_local_usage();
         assert_eq!(app.observed_session_tokens(), (240, 20));
         assert!(app.cost.tokens_partial() && !app.cost.price_available());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn omitted_response_history_inline_preserves_gap_without_a_fake_message() -> Result<()> {
+    let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new()?;
+    for mode in [Mode::Raw, Mode::Relay] {
+        let script = Script::new(mode, vec![end()]);
+        let (mut app, _) = fixture(&script).await;
+        let ids = |session: &Session| {
+            session
+                .messages
+                .iter()
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let before = ids(&app.session);
+        crate::session_telemetry::save_context(&app.session, 777, None, script.name(), None, None);
+        let mut events = futures::stream::pending();
+        app.run_inline_turn(wait::InlineView::default(), &mut events, None)
+            .await?;
+        assert!(crate::session_telemetry::load_context(&app.session).is_none());
+        let restored = Session::load(&app.session.id)?;
+        assert_eq!(script.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(ids(&restored), before, "{:?}", restored.messages);
+        assert!(restored.has_omitted_response_after(before.last().unwrap()));
+        assert!(restored.token_usage_totals().partial);
+        assert!(!app.cost.price_available());
+        assert_eq!(app.cost.remote_call.response_only, mode == Mode::Relay);
     }
     Ok(())
 }

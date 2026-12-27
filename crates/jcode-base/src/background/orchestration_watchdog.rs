@@ -58,7 +58,40 @@ impl BackgroundTaskManager {
         self.watchdog.update(task_id, update)
     }
 
-    pub(super) fn publish_completion_once(&self, mut event: BackgroundTaskCompleted) {
+    pub(super) fn publish_status_completion(
+        &self,
+        status: &TaskStatusFile,
+        output_file: PathBuf,
+        output_preview: String,
+    ) {
+        let outcome_unknown = status.outcome_unknown();
+        self.publish_completion_once_with_outcome(
+            BackgroundTaskCompleted {
+                task_id: status.task_id.clone(),
+                tool_name: status.tool_name.clone(),
+                display_name: status.display_name.clone(),
+                session_id: status.session_id.clone(),
+                status: status.status.clone(),
+                exit_code: status.exit_code,
+                output_preview,
+                output_file,
+                duration_secs: optional_duration_secs(status.duration_secs),
+                notify: status.notify,
+                wake: status.wake && !outcome_unknown,
+            },
+            outcome_unknown,
+        );
+    }
+
+    fn publish_completion_once(&self, event: BackgroundTaskCompleted) {
+        self.publish_completion_once_with_outcome(event, false);
+    }
+
+    fn publish_completion_once_with_outcome(
+        &self,
+        mut event: BackgroundTaskCompleted,
+        outcome_unknown: bool,
+    ) {
         use crate::orchestration_watchdog::{ReconcileObservation, RuntimeState, WatchStatus};
 
         let task_id = event.task_id.clone();
@@ -81,7 +114,8 @@ impl BackgroundTaskManager {
         );
         let delivery_event_id = match reconciliation {
             Ok(record) => {
-                if record.status == WatchStatus::Completed {
+                // Repository or artifact evidence cannot replace a lost receipt.
+                if record.status == WatchStatus::Completed && !outcome_unknown {
                     event.status = BackgroundTaskStatus::Completed;
                     if !record.completion_evidence.is_empty() {
                         if !event.output_preview.is_empty() {
@@ -200,7 +234,17 @@ impl BackgroundTaskManager {
                 false
             }
         };
-        let (final_status, error) = if recovered_from_evidence {
+        let remote_bash = is_hosted_bash(&status.tool_name, &status.session_id);
+        let recovered_from_evidence = recovered_from_evidence && !remote_bash;
+        let (final_status, error) = if remote_bash {
+            status.wake = false;
+            (
+                BackgroundTaskStatus::Failed,
+                Some(lost_bash_receipt(
+                    "The gateway exited before receiving the command result.",
+                )),
+            )
+        } else if recovered_from_evidence {
             (BackgroundTaskStatus::Completed, None)
         } else {
             (
@@ -225,24 +269,7 @@ impl BackgroundTaskManager {
 
         let output_path = self.output_path_for(&status.task_id);
         let output = read_watch_output(&output_path).await;
-        let output_preview = if output.len() > 500 {
-            format!("{}...", crate::util::truncate_str(&output, 500))
-        } else {
-            output
-        };
-        self.publish_completion_once(BackgroundTaskCompleted {
-            task_id: status.task_id.clone(),
-            tool_name: status.tool_name.clone(),
-            display_name: status.display_name.clone(),
-            session_id: status.session_id.clone(),
-            status: final_status,
-            exit_code,
-            output_preview,
-            output_file: output_path,
-            duration_secs: optional_duration_secs(duration_secs),
-            notify: status.notify,
-            wake: status.wake,
-        });
+        self.publish_status_completion(&status, output_path, status.completion_preview(output));
 
         status
     }
@@ -530,24 +557,7 @@ impl BackgroundTaskManager {
 
             let output_path = self.output_path_for(&status.task_id);
             let output = read_watch_output(&output_path).await;
-            let output_preview = if output.len() > 500 {
-                format!("{}...", crate::util::truncate_str(&output, 500))
-            } else {
-                output
-            };
-            self.publish_completion_once(BackgroundTaskCompleted {
-                task_id: status.task_id.clone(),
-                tool_name: status.tool_name.clone(),
-                display_name: status.display_name.clone(),
-                session_id: status.session_id.clone(),
-                status: status.status.clone(),
-                exit_code: status.exit_code,
-                output_preview,
-                output_file: output_path,
-                duration_secs: optional_duration_secs(status.duration_secs),
-                notify: status.notify,
-                wake: status.wake,
-            });
+            self.publish_status_completion(&status, output_path, status.completion_preview(output));
             if matches!(
                 record.status,
                 WatchStatus::Watching | WatchStatus::RetryScheduled

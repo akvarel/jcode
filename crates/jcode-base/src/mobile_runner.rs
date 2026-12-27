@@ -30,7 +30,8 @@ pub use usage::LiveAccountUsage;
 #[path = "mobile_runner_poll_tests.rs"]
 mod poll_tests;
 pub use local::{
-    LiveSession, LocalSessionHost, MAX_REPORTED_SESSIONS, run_local_once, spawn_local_runner,
+    LiveSession, LocalSessionAction, LocalSessionActions, LocalSessionHost, MAX_REPORTED_SESSIONS,
+    enabled as local_commands_enabled, run_local_once, spawn_local_runner,
 };
 #[path = "mobile_runner_process.rs"]
 mod process;
@@ -85,6 +86,9 @@ pub struct MobileCommand {
     pub kind: String,
     pub session_id: Option<String>,
     pub text: String,
+    /// Supplied only by an opted-in phone on a single local message.
+    #[serde(default)]
+    pub supports_inline_html: bool,
     #[serde(default)]
     pub images: Vec<MobileImage>,
     #[serde(default)]
@@ -96,16 +100,51 @@ pub struct MobileCommand {
 #[derive(Debug, Clone, Deserialize)]
 pub struct MobileImage {
     pub media_type: String,
+    #[serde(default)]
     pub data: String,
+    /// Bytes too large for the command row, held by the API until delivery.
+    #[serde(default)]
+    pub attachment_id: Option<String>,
 }
 
+/// Stay inside the API's 120-second handoff lease, across all attachments.
+const ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(90);
+
 impl MobileCommand {
+    /// Inline items share a 1 MiB budget. Referenced videos are limited to
+    /// 16 MiB each, the same as a video attached on this computer.
+    async fn resolved_images(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        key: &str,
+    ) -> Result<Vec<(String, String)>> {
+        anyhow::ensure!(self.images.len() <= 4, "at most 4 attachments are allowed");
+        let mut inline = self.validated_images()?.into_iter();
+        let resolve = async {
+            let mut images = Vec::with_capacity(self.images.len());
+            for image in &self.images {
+                images.push(match &image.attachment_id {
+                    Some(id) => {
+                        download_attachment(client, base, key, id, &image.media_type).await?
+                    }
+                    None => inline.next().context("missing inline attachment")?,
+                });
+            }
+            Ok(images)
+        };
+        tokio::time::timeout(ATTACHMENT_TIMEOUT, resolve)
+            .await
+            .context("the video took too long to download on this computer")?
+    }
+
     fn validated_images(&self) -> Result<Vec<(String, String)>> {
         use base64::Engine;
         anyhow::ensure!(self.images.len() <= 4, "at most 4 attachments are allowed");
         let mut bytes = 0usize;
         self.images
             .iter()
+            .filter(|image| image.attachment_id.is_none())
             .map(|image| {
                 anyhow::ensure!(
                     !image.data.is_empty() && image.data.len() <= 1_398_104,
@@ -451,6 +490,52 @@ enum CompletionPayload<'a> {
         error: &'a str,
         status: &'static str,
     },
+}
+
+async fn download_attachment(
+    client: &reqwest::Client,
+    base: &str,
+    key: &str,
+    id: &str,
+    media_type: &str,
+) -> Result<(String, String)> {
+    use crate::message::video;
+    use base64::Engine;
+    anyhow::ensure!(
+        id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
+        "invalid attachment id"
+    );
+    anyhow::ensure!(
+        matches!(media_type, "video/mp4" | "video/webm" | "video/quicktime"),
+        "unsupported attachment media type"
+    );
+    let mut response = client
+        .get(format!("{base}/mobile/commands/attachments/{id}"))
+        .bearer_auth(key)
+        .timeout(ATTACHMENT_TIMEOUT)
+        .send()
+        .await
+        .context("could not download the video")?;
+    anyhow::ensure!(
+        response.status().is_success(),
+        "could not download the video: {}",
+        response.status()
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("video download was interrupted")?
+    {
+        anyhow::ensure!(
+            bytes.len() + chunk.len() <= video::MAX_BYTES,
+            "video exceeds 16 MiB"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    video::validate(media_type, &data)?;
+    Ok((media_type.to_owned(), data))
 }
 
 fn completion_request(
