@@ -72,9 +72,11 @@ fn read_startup<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<ReplayStartup>, D::Error> {
     let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    // Startup facts are optional display hints. Unsupported or oversized
+    // metadata from another exporter must not prevent transcript replay.
     Ok(match serde_json::from_value::<ReplayStartup>(value) {
         Ok(startup) if startup.accounts.len() <= 16 => Some(startup),
-        _ => None, // Replay accepts snapshots without compatible startup facts.
+        _ => None,
     })
 }
 

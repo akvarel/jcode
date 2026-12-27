@@ -1,19 +1,21 @@
 name: CI
 
 on:
-  # Nightly and release requests dispatch the same unmodified branch workflow.
-  # No source-ref input: every job must build the SHA recorded by Actions.
+  # The release driver requests CI for the current master commit. A manual
+  # dispatch validates the selected ref without tagging or publishing it.
+  # Never accept a source-ref input: the run SHA must identify the checkout.
   workflow_dispatch:
   push:
     branches: [main, master, "feature/**"]
   pull_request:
     branches: [main, master, "feature/**"]
 
-# Replace stale PR runs, but never cancel a pinned release candidate when
-# another commit is selected for CI. Identical dispatches share a group.
+permissions:
+  contents: read
+
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.sha }}
+  cancel-in-progress: false
 
 env:
   JCODE_CI: "1"
@@ -259,18 +261,14 @@ jobs:
           RUSTC="$(rustup which rustc)"
           export RUSTC
           bash scripts/justrust_ci_run.sh build --locked --release --target x86_64-unknown-linux-gnu
+          git diff --exit-code -- Cargo.lock
 
   build:
     name: Build & Test (${{ matrix.os }})
     # Keep *all* debug tests on their native runner. Hosted precompilation
     # cannot populate the local target directory used by later test steps.
     runs-on: ${{ matrix.os }}
-    # 35 minutes covers a normal push (~12 min with a warm Swatinem cache) but
-    # not a *rerun*, where the cache is cold: three consecutive reruns of a
-    # known-good commit were cancelled at the cap, each getting further through
-    # the same green steps (#693). A rerun is exactly what you reach for after a
-    # concurrency cancellation, so the old cap made healthy commits look red.
-    # 75 still bounds a genuinely hung job well under the windows job's 150.
+    # Leave room for reruns with a cold compiler cache.
     timeout-minutes: 75
     # Some dependencies (e.g. convert_case 0.10.0 via derive_more/crossterm, and
     # proc-macro2/quote) accidentally ship a `rust-toolchain.toml` *inside their
@@ -352,12 +350,17 @@ jobs:
       - name: Run deterministic retention-readiness cohort
         shell: bash
         run: |
-          # A cold jcode-app-core test harness compiles heavy optional provider
-          # dependencies and can exceed three minutes on hosted runners. The
-          # cohort itself runs in under a second once the lib test is built.
           python3 .github/scripts/run_with_timeout.py 600 \
             "$(rustup which cargo)" test --locked --target ${{ matrix.target }} \
             -p jcode-app-core --lib retention_readiness -- --nocapture
+
+      - name: Compile integration test binaries
+        shell: bash
+        # Warm the native build cache before the shorter test timeouts start.
+        run: |
+          python3 .github/scripts/run_with_timeout.py 900 \
+            "$(rustup which cargo)" test --locked --target ${{ matrix.target }} \
+            --test provider_matrix --test e2e --no-run
 
       - name: Check shared hosted agent and reverse-worker isolation
         if: runner.os == 'Linux'
@@ -454,21 +457,9 @@ jobs:
             exit 1
           fi
 
-      - name: Run stdin-forwarding cohort (all platforms)
+      - name: Run stdin-forwarding cohort
         shell: bash
-        # These tests exercise the per-platform stdin detector, whose
-        # implementations are entirely separate (`/proc/PID/syscall` on Linux,
-        # `proc_pidinfo` + thread state on macOS). They were never gated: the
-        # only `jcode-app-core --lib` run above is filtered to
-        # `retention_readiness`, and the broader suite is Linux-only, so the
-        # macOS detector had no coverage at all. `TH_STATE_WAITING` was defined
-        # as 2 (`TH_STATE_STOPPED`) rather than 3, which silently disabled
-        # macOS stdin forwarding entirely until #651.
-        #
-        # Deliberately not Linux-gated: running this on both Unix platforms is
-        # the whole point. Windows is a separate job and is not covered here,
-        # because these tests drive `head -n1`, which stock Windows does not
-        # provide; the Windows detector still has no test coverage.
+        # The stdin detector uses different kernel APIs on Linux and macOS.
         run: |
           python3 .github/scripts/run_with_timeout.py 600 \
             "$(rustup which cargo)" test --locked --target ${{ matrix.target }} \
@@ -501,17 +492,6 @@ jobs:
             --skip copy_badge_shortcut \
             --skip test_prompt_entry_shimmer_color_moves_across_positions \
             --skip right_fact_stack_uses_neutral_gray_except_for_context_usage
-
-      - name: Compile integration test binaries
-        shell: bash
-        # Build the integration-test binaries up front (not counted against the
-        # run steps' execution budgets). The e2e suite in particular is heavy
-        # (burst-spawn concurrency), and folding compilation into its 900s run
-        # budget was pushing slower hosted ubuntu/macos runners over the limit.
-        run: |
-          python3 .github/scripts/run_with_timeout.py 900 \
-            "$(rustup which cargo)" test --locked --target ${{ matrix.target }} \
-            --test provider_matrix --test e2e --no-run
 
       - name: Run provider matrix tests
         shell: bash
@@ -856,8 +836,7 @@ jobs:
 
       - name: Check full Windows ARM64 release configuration
         shell: pwsh
-        # Unlike the advisory Linux cross-check, this uses the native MSVC
-        # toolchain and the release feature graph, including the companion.
+        # Use the native MSVC toolchain and release features, including the companion.
         run: |
           & justrust check --local --locked -p jcode --bins --target aarch64-pc-windows-msvc --no-default-features --features pdf
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

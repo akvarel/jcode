@@ -107,7 +107,9 @@ impl Agent {
         tool_name: String,
         input: serde_json::Value,
     ) -> anyhow::Result<()> {
+        use super::turn_streaming_mpsc::{execute_with_background, requires_receipt};
         use super::{NativeToolResult, ToolContext, ToolExecutionMode};
+        use crate::tool::remote_exec::UnknownToolOutcome;
         use anyhow::Context;
         anyhow::ensure!(
             !self.provider.owns_agent_loop(),
@@ -134,20 +136,40 @@ impl Agent {
                 graceful_shutdown_signal: Some(self.graceful_shutdown.clone()),
                 execution_mode: ToolExecutionMode::AgentTurn,
             };
-            crate::telemetry::record_tool_call();
+            let needs_receipt = requires_receipt(&ctx.session_id, &tool_name);
+            let work = execute_with_background(
+                self.registry.clone(),
+                tool_name.clone(),
+                input.clone(),
+                ctx,
+                self.soft_interrupt_queue(),
+            );
             let output = tokio::select! {
                 biased;
                 _ = self.graceful_shutdown.notified() => anyhow::bail!("{INFERENCE_NO_REPLAY}: native tool cancelled"),
-                _ = sender.closed() => anyhow::bail!("{INFERENCE_NO_REPLAY}: native tool receiver closed"),
-                output = super::turn_streaming_mpsc::execute_with_background(
-                    self.registry.clone(), tool_name.clone(), input.clone(), ctx, self.soft_interrupt_queue(),
-                ) => output,
+                // Never start on a closed channel. Once started, a ready tool
+                // result (including a typed loss) takes precedence over close.
+                output = async {
+                    if sender.is_closed() {
+                        return None;
+                    }
+                    crate::telemetry::record_tool_call();
+                    Some(work.await)
+                } => output,
+                _ = sender.closed() => needs_receipt.then(|| {
+                    Err(UnknownToolOutcome::new(
+                        "The native callback closed before the tool returned a receipt."
+                    ).into())
+                }),
+            };
+            let Some(output) = output else {
+                anyhow::bail!("{INFERENCE_NO_REPLAY}: native tool receiver closed")
             };
             match output {
                 Ok(output) => NativeToolResult::success(request_id, output.output),
                 Err(mut error) => {
                     crate::telemetry::record_tool_failure();
-                    if error.is::<crate::tool::remote_exec::UnknownToolOutcome>() {
+                    if error.is::<UnknownToolOutcome>() {
                         let (_, blocks) = super::tool_error_result(&request_id, &mut error);
                         self.add_message(
                             Role::Assistant,
@@ -189,12 +211,30 @@ impl Agent {
         text: &mut String,
         calls: &mut Vec<ToolCall>,
         results: &mut std::collections::HashMap<String, (String, bool)>,
+        events: Option<&crate::stream_batching::BatchingSender>,
     ) -> anyhow::Result<()> {
         if results.is_empty() {
             return Ok(());
         }
         crate::network_retry::validate_tool_call_ids(calls)?;
-        if let Some((assistant, user)) = super::take_relayed_round(text, calls, results) {
+        let round = super::take_relayed_round(text, calls, results, |call, output| {
+            output.images = self.provider.take_relayed_tool_images(call, &output.output);
+            if let Some(tx) = events
+                && !output.images.is_empty()
+            {
+                let images =
+                    super::tool_output_side_pane_images(&call.id, &call.name, &call.input, output);
+                let event = ServerEvent::SidePaneImages {
+                    session_id: self.session.id.clone(),
+                    images,
+                };
+                if tx.send(event).is_err() {
+                    // A lost viewer must not prevent checkpointing remote effects.
+                    crate::logging::debug("Client disconnected before tool image delivery");
+                }
+            }
+        });
+        if let Some((assistant, user)) = round {
             self.add_message(Role::Assistant, assistant);
             self.add_message(Role::User, user);
             self.session
@@ -213,6 +253,7 @@ impl Agent {
         text: &mut String,
         calls: &mut Vec<ToolCall>,
         results: &mut std::collections::HashMap<String, (String, bool)>,
+        events: Option<&crate::stream_batching::BatchingSender>,
     ) -> anyhow::Result<StreamEvent> {
         let item = match item {
             Ok(StreamEvent::Error {
@@ -224,7 +265,7 @@ impl Agent {
         // A relay stream spans many individual inferences. A rollback only
         // replaces the latest, never any earlier completed tool work.
         if !results.is_empty() {
-            self.checkpoint_receipts(text, calls, results)?;
+            self.checkpoint_receipts(text, calls, results, events)?;
         }
         if (committed || self.provider.handles_tools_internally())
             && !self.provider.relays_remote_agent_activity()
@@ -359,15 +400,18 @@ fn record_partial_stream_usage(
     usage: ObservedStreamUsage,
     resolved_model: Option<&str>,
 ) {
-    let counts = crate::telemetry::ProviderUsage::from(usage.counters);
-    counts.record_session(&usage.provider, usage.input_includes_cache);
+    crate::telemetry::ProviderUsage::record_observation(
+        &usage.provider,
+        usage.counters,
+        usage.input_includes_cache,
+    );
     crate::telemetry::record_response_usage(
         Some(session_id),
         &usage.provider,
         &usage.model,
         resolved_model,
         crate::telemetry::UsageSource::Agent,
-        counts,
+        usage.counters,
         usage.input_includes_cache,
     );
 }

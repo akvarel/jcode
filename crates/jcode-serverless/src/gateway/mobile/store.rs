@@ -31,9 +31,9 @@ fn valid(id: &str) -> bool {
 }
 
 fn milliseconds(time: SystemTime) -> i64 {
+    // Session IDs and picker timestamps use unsigned time since the epoch.
     time.duration_since(UNIX_EPOCH)
-        .unwrap_or(std::time::Duration::ZERO)
-        .as_millis() as i64
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
 fn open(store: &TenantStore, path: &str) -> Result<Option<File>> {
@@ -244,6 +244,8 @@ impl Settings {
         let cp = checkpoint(ctx, id)?;
         ensure!(!cp.as_ref().is_some_and(|cp| cp.unfinished), BUSY);
         let saved = transcript_file(store, id)?.is_some();
+        super::super::environments::clear_mobile(ctx, id).map_err(|_| anyhow!(UNAVAILABLE))?;
+        super::super::session_cost::clear(ctx, id).map_err(|_| anyhow!(UNAVAILABLE))?;
         // Retain routing and the directory even for a pre-mobile conversation.
         self.save(ctx, id)?;
         if cp.is_some() {
@@ -308,9 +310,10 @@ fn summary(store: &TenantStore, id: &str, limit: u64) -> Result<Summary> {
     Ok(Summary {
         title,
         bytes: meta.len(),
+        // Modification time is optional display metadata on some filesystems.
         updated: match meta.modified() {
             Ok(time) => Some(milliseconds(time)),
-            Err(_) => None, // Some filesystems do not report modification times.
+            Err(_) => None,
         },
     })
 }
@@ -431,11 +434,12 @@ pub(super) fn list(
 #[cfg(unix)]
 #[cfg(test)]
 #[test]
-fn settings_unlock_before_an_inherited_descriptor_closes() {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let lock = SettingsLock(file.reopen().unwrap());
-    lock.0.try_lock().unwrap();
-    let _inherited = lock.0.try_clone().unwrap();
+fn settings_unlock_before_an_inherited_descriptor_closes() -> Result<()> {
+    let file = tempfile::NamedTempFile::new()?;
+    let lock = SettingsLock(file.reopen()?);
+    lock.0.try_lock()?;
+    let _inherited = lock.0.try_clone()?;
     drop(lock);
-    file.reopen().unwrap().try_lock().unwrap();
+    file.reopen()?.try_lock()?;
+    Ok(())
 }

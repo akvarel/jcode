@@ -4,8 +4,8 @@ use crate::session_columns::closed_status_color;
 #[test]
 fn only_a_visible_foreground_spinner_requests_fast_ticks() {
     let snap = Snapshot::prepare(demo_snapshot());
-    let table = |page, width, cursor| {
-        session_columns::render_session_rows(&snap, width, 1, cursor, true, 100, page, None).1
+    let table = |page: session_columns::SessionPage, width, cursor| {
+        session_columns::render_session_rows(&snap, width, 1, page.view(cursor, true, 100), None).1
     };
     use session_columns::SessionPage::*;
     assert!(table(Activity, 120, 0));
@@ -97,11 +97,8 @@ fn offscreen_clients_and_workers_scroll_and_timeline_stops_at_the_viewport() {
     }
 }
 
-/// Time the same snapshot handoff and draw as the interactive loop. Include
-/// sessions with no version baseline, duplicate tenants and long event lists.
-#[test]
-#[ignore = "manual dashboard latency benchmark"]
-fn large_dashboard_frames() {
+/// Include sessions with no version baseline, duplicate tenants and long event lists.
+fn large_fleet() -> GatewayStatusSnapshot {
     let mut snap = demo_snapshot();
     for i in 0..500 {
         let tenant = format!("tenant-{i:04}");
@@ -135,21 +132,71 @@ fn large_dashboard_frames() {
             snap.session_usage.push(usage);
         }
     }
+    snap
+}
+
+fn report(label: &str, mut samples: Vec<Duration>) {
+    samples.sort_unstable();
+    eprintln!("{label}: p50 {:?} p95 {:?}", samples[9], samples[18]);
+}
+
+/// The old generation can be expensive to release even after publication.
+/// Measure all three stages separately from network or terminal latency.
+#[test]
+#[ignore = "manual dashboard latency benchmark"]
+fn large_dashboard_refresh() {
+    let body = serde_json::to_vec(&large_fleet()).unwrap();
+    eprintln!("status: {} bytes", body.len());
+    let (mut decode, mut index, mut retire) = (vec![], vec![], vec![]);
+    for n in 0..21 {
+        let start = Instant::now();
+        let raw = admin::decode_status(&body).unwrap();
+        let decoded = Instant::now();
+        let snap = Snapshot::prepare(raw);
+        let indexed = Instant::now();
+        drop(std::hint::black_box(snap));
+        if n > 0 {
+            retire.push(indexed.elapsed());
+            index.push(indexed - decoded);
+            decode.push(decoded - start);
+        }
+    }
+    report("decode", decode);
+    report("index", index);
+    report("retire", retire);
+}
+
+/// Time the same snapshot handoff and draw as the interactive loop.
+#[test]
+#[ignore = "manual dashboard latency benchmark"]
+fn large_dashboard_frames() {
     let state = DashboardState {
-        snapshot: Some(Snapshot::prepare(snap)),
+        snapshot: Some(Snapshot::prepare(large_fleet())),
         gateway_url: "demo".into(),
         demo: true,
         poll_count: 1,
         ..Default::default()
     };
     let mut terminal = Terminal::new(TestBackend::new(220, 60)).unwrap();
-    for (label, tabs) in [
-        ("sessions", [0, 0]),
-        ("accounts", [4, 0]),
-        ("environments", [5, 0]),
-        ("clients", [1, 0]),
-        ("workers", [2, 0]),
-        ("onboarding", [3, 5]),
+    let mut viewport = session_columns::Viewport::default();
+    enum Scenario {
+        Cold,
+        Scroll,
+        Cursor,
+        Spinner,
+    }
+    use Scenario::*;
+    for (label, tabs, scenario) in [
+        ("sessions cold", [0, 0], Cold),
+        ("sessions", [0, 0], Scroll),
+        ("sessions cursor", [0, 0], Cursor),
+        ("sessions spinner", [0, 0], Spinner),
+        ("accounts cold", [4, 0], Cold),
+        ("accounts", [4, 0], Scroll),
+        ("environments", [5, 0], Scroll),
+        ("clients", [1, 0], Scroll),
+        ("workers", [2, 0], Scroll),
+        ("onboarding", [3, 5], Scroll),
     ] {
         let mut view = View {
             tabs,
@@ -157,12 +204,20 @@ fn large_dashboard_frames() {
         };
         let mut samples = Vec::new();
         for n in 0..21 {
-            view.cursor[0] = 400 + n;
+            view.cursor[0] = match scenario {
+                Cold => {
+                    viewport = session_columns::Viewport::default();
+                    400 + n
+                }
+                Scroll => 400 + n,
+                Cursor => 1 + n,
+                Spinner => 0,
+            };
             let start = Instant::now();
             let frame = state.clone();
             terminal
                 .draw(|f| {
-                    draw(f, &view, &frame);
+                    draw_cached(f, &view, &frame, &mut viewport);
                 })
                 .unwrap();
             drop(frame);
@@ -170,8 +225,7 @@ fn large_dashboard_frames() {
                 samples.push(start.elapsed());
             }
         }
-        samples.sort_unstable();
-        eprintln!("{label}: p50 {:?} p95 {:?}", samples[9], samples[18]);
+        report(label, samples);
     }
 }
 
@@ -330,6 +384,70 @@ fn closed_sessions_turn_red_when_never_answered_or_failed() {
 }
 
 #[test]
+fn sessions_reserve_last_error_even_when_unselected_and_other_columns_appear() {
+    use unicode_width::UnicodeWidthStr;
+    let mut snap = demo_snapshot();
+    snap.session_usage[0].last_error.as_mut().unwrap().at_unix_s = 100;
+    snap.closed_sessions[0].closed_at_unix_s = Some(100);
+    for worker in &mut snap.active_workers {
+        worker.idle_since_unix_s = Some(100);
+    }
+    let snap = Snapshot::prepare(snap);
+    let page = session_columns::SessionPage::Activity;
+    // Use the inner table width. A 102-column terminal has two border cells.
+    for width in 56..=360 {
+        let (rows, _) =
+            session_columns::render_session_rows(&snap, width, 5, page.view(1, false, 225), None);
+        let header = rows[0].to_string();
+        assert!(!header.contains('…'), "{width}: {header}");
+        let (heading_prefix, _) = header
+            .split_once("LAST ERROR")
+            .unwrap_or_else(|| panic!("{width}: {header}"));
+        let row = rows
+            .iter()
+            .find(|row| row.to_string().contains("12K↑"))
+            .unwrap();
+        let text = row.to_string();
+        assert_eq!(rows[0].width(), width, "{width}: {header}");
+        assert_eq!(row.width(), width, "{width}: {text}");
+        // Account for the spinner and ellipses in the row in terminal cells.
+        let prefix = text
+            .split_once("!2m")
+            .or_else(|| text.split_once("Open 2m"))
+            .unwrap_or_else(|| panic!("{width}: {text}"))
+            .0;
+        assert_eq!(prefix.width(), heading_prefix.width(), "{width}: {text}");
+        assert!(
+            row.spans
+                .iter()
+                .any(|s| s.style.fg == Some(BAD) && s.content.contains("409")),
+            "{width}: {text}"
+        );
+        assert!(
+            text.contains("$0.083") && text.contains("3> Run"),
+            "{width}: {text}"
+        );
+        assert!(
+            rows[2].to_string().trim_end().ends_with('-'),
+            "{width}: {}",
+            rows[2]
+        );
+        if width == 100 {
+            assert!(
+                header.starts_with("STATUS ") && header.contains("EMAIL"),
+                "{header}"
+            );
+            assert!(
+                text.contains("409: select") && text.contains("1.2.1/1.5.0-dev"),
+                "{text}"
+            );
+            assert!(rows[2].to_string().starts_with("● Idle 2m"));
+            assert!(rows.iter().any(|r| r.to_string().starts_with("Closed 2m")));
+        }
+    }
+}
+
+#[test]
 fn last_error_shows_age_and_selected_detail_even_on_narrow_terminals() {
     let mut snap = demo_snapshot();
     snap.session_usage[0].last_error.as_mut().unwrap().at_unix_s = 100;
@@ -343,13 +461,14 @@ fn last_error_shows_age_and_selected_detail_even_on_narrow_terminals() {
         assert!(rows.len() <= 5);
         if width >= 110 {
             assert!(rows[0].to_string().contains("LAST ERROR"));
-            assert!(
-                rows.iter()
-                    .any(|r| r.to_string().contains(&format!("{age} ago 409")))
-            );
+            assert!(rows.iter().any(|r| {
+                let line = r.to_string();
+                line.contains(&format!("Open {age} ago 409"))
+                    || line.contains(&format!("!{age} 409"))
+            }));
         }
         assert!(rows.last().unwrap().to_string().starts_with(&format!(
-            "Last error ({age} ago): 409: selected serverless account"
+            "Open · 0123456789ab · {age} ago: 409: selected serverless"
         )));
     }
     snap.session_usage[0].last_error = None;
@@ -366,6 +485,7 @@ fn keyboard_focus_cycles_between_sessions_and_runtime() {
     let mut view = View::default();
     let mut refresh = false;
     for (key, panel, tab) in [
+        (KeyCode::Left, Panel::Workers, "Errors"),
         (KeyCode::Left, Panel::Workers, "History"),
         (KeyCode::Tab, Panel::Runtime, "AWS Host"),
         (KeyCode::Right, Panel::Runtime, "Vault"),
@@ -412,6 +532,7 @@ fn dump_renders_cleanly_at_standard_and_narrow_widths() {
     assert_eq!(sessions_border.chars().position(|c| c == '╮'), Some(134));
     assert!(wide.contains("AWS Host"));
     let expanded = dump(&view, &state, 320, 34).unwrap();
+    assert!(expanded.contains("LAST PROMPT") && expanded.contains("LAST ERROR"));
     let worker = expanded.lines().find(|line| line.contains("12K↑")).unwrap();
     assert!(worker.contains("serverless"), "{worker}");
     let wider = dump(&view, &state, 170, 34).unwrap();
@@ -428,7 +549,8 @@ fn dump_renders_cleanly_at_standard_and_narrow_widths() {
         "12K↑ 840↓",
         "$0.083",
         "sonnet",
-        "LAST PRO",
+        "PROMPT",
+        "LAST ERROR",
         "RUNTIME/CLIENT",
         "1.2.1/1.5.0-dev",
         "PLAN TITLE",
@@ -453,7 +575,8 @@ fn dump_renders_cleanly_at_standard_and_narrow_widths() {
         "API EST $",
         "12K↑ 840↓",
         "$0.083",
-        "LAST PRO",
+        "PROMPT",
+        "LAST ERROR",
         "3> Run",
     ] {
         assert!(narrow.contains(value), "{narrow}");
@@ -540,10 +663,7 @@ fn environment_page_distinguishes_client_os_from_selected_executor_at_narrow_wid
         &Snapshot::prepare(snap),
         58,
         20,
-        0,
-        true,
-        now_unix_s(),
-        session_columns::SessionPage::Environments,
+        session_columns::SessionPage::Environments.view(0, true, now_unix_s()),
         None,
     );
     assert!(rows[0].to_string().contains("EXEC ENV"));
@@ -567,10 +687,7 @@ fn execution_env_tags_follow_reported_locality_not_the_worker_name() {
             &Snapshot::prepare(snap.clone()),
             130,
             20,
-            0,
-            true,
-            now_unix_s(),
-            session_columns::SessionPage::Environments,
+            session_columns::SessionPage::Environments.view(0, true, now_unix_s()),
             None,
         );
         assert!(

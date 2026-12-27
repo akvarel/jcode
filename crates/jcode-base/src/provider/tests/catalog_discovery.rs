@@ -13,8 +13,12 @@ fn bedrock_current_flagship_can_advance_to_a_newer_catalog_route() {
         cheapness: None,
     }];
     assert_eq!(
-        bedrock_promoted_default(bedrock::BedrockProvider::PLACEHOLDER_DEFAULT_MODEL, &routes)
-            .as_deref(),
+        bedrock_promoted_default(
+            bedrock::BedrockProvider::PLACEHOLDER_DEFAULT_MODEL,
+            &routes,
+            Some("us-east-1"),
+        )
+        .as_deref(),
         Some("us.anthropic.claude-opus-6-v1")
     );
 }
@@ -107,6 +111,12 @@ fn catalog_refresh_reaches_every_runtime_slot_and_compatible_profile() {
         // optional OpenRouter failure must not fail the active profile refresh.
         *provider.active.write().unwrap() = ActiveProvider::OpenRouter;
         ProviderRegistry::new(&provider).set_active_compatible_profile(GROK_BUILD_PROFILE_ID);
+        assert_eq!(
+            provider.fork_model_switch_request(ActiveProvider::OpenRouter, "grok-99.10"),
+            "grok-build:grok-99.10"
+        );
+        let fork = provider.fork();
+        assert_eq!(fork.model(), "static-fallback");
         let real_openrouter = &probes
             .iter()
             .find(|(name, _)| *name == "openrouter")
@@ -122,6 +132,11 @@ fn catalog_refresh_reaches_every_runtime_slot_and_compatible_profile() {
             .unwrap()
             .1;
         active.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = runtime.block_on(fork.refresh_model_catalog()).unwrap_err();
+        assert!(
+            error.to_string().contains(GROK_BUILD_PROFILE_ID),
+            "fork must keep the subscription, not remap it to the real OpenRouter key"
+        );
         let generation_before = catalog_generation();
         let error = runtime
             .block_on(provider.refresh_model_catalog())

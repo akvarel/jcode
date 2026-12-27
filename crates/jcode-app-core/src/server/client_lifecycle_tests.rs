@@ -324,6 +324,7 @@ fn subscribe_request(working_dir: Option<&str>) -> Request {
         selfdev: None,
         target_session_id: None,
         require_live: false,
+        relay_handoff: None,
         client_instance_id: None,
         client_has_local_history: false,
         history_base: None,
@@ -493,6 +494,7 @@ async fn client_initiated_turn_fans_out_stream_and_terminal_events_to_live_attac
             images: Vec::new(),
             system_reminder: None,
             active_skill: None,
+            pending_check: None,
             server_failover: false,
         },
         session_id,
@@ -727,6 +729,7 @@ async fn terminal_done_then_immediate_message_reconciles_finished_turn() {
             images: Vec::new(),
             system_reminder: None,
             active_skill: None,
+            pending_check: None,
             server_failover: false,
         },
         session_id,
@@ -756,6 +759,7 @@ async fn terminal_done_then_immediate_message_reconciles_finished_turn() {
                 images: Vec::new(),
                 system_reminder: None,
                 active_skill: None,
+                pending_check: None,
                 server_failover: false,
             })
             .unwrap();
@@ -1054,6 +1058,7 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
                 images: Vec::new(),
                 system_reminder: Some(continuation.to_string()),
                 active_skill: None,
+                pending_check: None,
                 server_failover: false,
             },
             session_id,
@@ -1119,6 +1124,7 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
                 images: Vec::new(),
                 system_reminder: Some(continuation.to_string()),
                 active_skill: Some("nonexistent-replay-skill".to_string()),
+                pending_check: None,
                 server_failover: false,
             },
             session_id,
@@ -1187,6 +1193,7 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
                     images: Vec::new(),
                     system_reminder: reminder.map(str::to_string),
                     active_skill: None,
+                    pending_check: None,
                     server_failover: false,
                 },
                 session_id,
@@ -1285,6 +1292,7 @@ fn reload_starting_rejects_new_turns_for_multiple_sessions() {
                     images: Vec::new(),
                     system_reminder: None,
                     active_skill: None,
+                    pending_check: None,
                     server_failover: false,
                 },
                 session_id,
@@ -1369,7 +1377,6 @@ async fn lightweight_comm_request_skips_full_session_initialization() {
     let event_history = Arc::new(RwLock::new(std::collections::VecDeque::new()));
     let event_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (swarm_event_tx, _) = broadcast::channel(8);
-    let (_global_event_tx, _) = broadcast::channel(8);
     let global_is_processing = Arc::new(RwLock::new(false));
     let shutdown_signals = Arc::new(RwLock::new(HashMap::new()));
     let soft_interrupt_queues: SessionInterruptQueues = Arc::new(RwLock::new(HashMap::new()));
@@ -1378,7 +1385,6 @@ async fn lightweight_comm_request_skips_full_session_initialization() {
     let server_task = tokio::spawn(handle_client(
         server_stream,
         Arc::clone(&sessions),
-        _global_event_tx,
         provider_template,
         global_is_processing,
         global_session_id,

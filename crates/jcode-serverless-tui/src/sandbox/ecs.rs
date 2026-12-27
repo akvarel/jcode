@@ -85,11 +85,11 @@ fn timestamp(value: &Value) -> Option<u64> {
     (seconds >= 0).then_some(seconds as u64)
 }
 
-fn parse_optional_number<T: std::str::FromStr>(value: &str) -> Option<T> {
-    match value.parse() {
-        Ok(number) => Some(number),
-        Err(_) => None, // AWS may omit optional numeric fields or return placeholders.
-    }
+// These optional fields are estimates, not evidence of identity or state.
+// Show a missing measurement rather than zero or a raw untrusted string.
+fn quantity(raw: &str) -> Option<u32> {
+    let Ok(n) = raw.parse() else { return None };
+    Some(n)
 }
 
 fn parse(task: &Value) -> Read<Task> {
@@ -117,7 +117,7 @@ fn parse(task: &Value) -> Read<Task> {
     let revision = task["definition"]
         .as_str()
         .and_then(|arn| arn.rsplit_once(":task-definition/jcode-execution:"))
-        .and_then(|(_, revision)| parse_optional_number(revision));
+        .and_then(|(_, revision)| quantity(revision));
     let code = [
         "TaskFailedToStart",
         "EssentialContainerExited",
@@ -133,14 +133,17 @@ fn parse(task: &Value) -> Read<Task> {
         phase,
         status,
         revision,
-        cpu: task["cpu"].as_str().and_then(parse_optional_number),
-        memory: task["memory"].as_str().and_then(parse_optional_number),
+        cpu: task["cpu"].as_str().and_then(quantity),
+        memory: task["memory"].as_str().and_then(quantity),
         created: timestamp(&task["created"]),
         started: timestamp(&task["started"]),
         stopped: timestamp(&task["stopped"]),
-        exit: task["exit"]
-            .as_i64()
-            .and_then(|n| parse_optional_number(&n.to_string())),
+        exit: task["exit"].as_i64().and_then(|n| {
+            let Ok(code) = i32::try_from(n) else {
+                return None;
+            };
+            Some(code)
+        }),
         code,
     })
 }

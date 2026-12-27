@@ -2,6 +2,7 @@
 import copy
 import importlib.util
 import pathlib
+import re
 import subprocess
 import unittest
 from unittest.mock import Mock, patch
@@ -25,6 +26,10 @@ def run(**changes):
 def jobs(attempt=1):
     return [dict(name=name, status="completed", conclusion="success", run_attempt=attempt)
             for name in gate.MANDATORY_JOBS]
+
+
+def historical_jobs():
+    return [dict(name="Quality Guardrails", status="completed", conclusion="success"), *jobs()]
 
 
 class FakeAPI:
@@ -103,7 +108,7 @@ class ReleaseCITests(unittest.TestCase):
         self.authorize(delayed_index)
 
     def advisory_jobs(self, step="Check formatting"):
-        items = jobs()
+        items = historical_jobs()
         items[0].update(conclusion="failure", steps=[
             dict(name="Check all targets and all features", status="completed", conclusion="success"),
             dict(name=step, status="completed", conclusion="failure"),
@@ -164,7 +169,7 @@ class ReleaseCITests(unittest.TestCase):
     def test_preview_accepts_only_named_platform_and_cache_skips(self):
         for name, optional in gate.PREVIEW_OPTIONAL_SKIPS.items():
             with self.subTest(job=name):
-                items = jobs()
+                items = historical_jobs()
                 job = next(item for item in items if item["name"] == name)
                 advisory = sorted(gate.PREVIEW_ADVISORY_JOBS[name])[0]
                 job.update(conclusion="failure", steps=[
@@ -182,7 +187,7 @@ class ReleaseCITests(unittest.TestCase):
                     job["steps"].pop()
 
     def test_linux_security_cannot_be_skipped_after_advisory_failure(self):
-        items = jobs()
+        items = historical_jobs()
         items[1].update(conclusion="failure", steps=[
             dict(name="Enforce warning budget (Linux, macOS)", status="completed", conclusion="failure"),
             dict(name="Security preflight (Linux)", status="completed", conclusion="skipped"),
@@ -225,6 +230,9 @@ class ReleaseCITests(unittest.TestCase):
         self.assertIn('authorize(repository, sha, timeout=0, preview=True)', publisher)
         stable = (ROOT / ".github/workflows/release.yml").read_text()
         self.assertNotIn('--preview', stable)
+        self.assertNotIn('--advisory', stable)
+        self.assertNotIn('--ignore-quality', stable)
+        self.assertIn('check_release_ci.py "$TAG_SHA" --repo "$GITHUB_REPOSITORY" --timeout 10800', stable)
 
     def test_different_sha_branch_or_event_never_authorizes(self):
         for changes in (dict(head_sha="b" * 40), dict(head_branch="feature"), dict(event="pull_request")):
@@ -247,11 +255,19 @@ class ReleaseCITests(unittest.TestCase):
             self.authorize(FakeAPI(detail=run(status="in_progress", conclusion=None)))
 
     def test_red_format_fails_fast_even_while_macos_is_queued(self):
-        items = jobs() + [dict(name="Format", status="completed", conclusion="failure")]
+        items = historical_jobs() + [dict(name="Format", status="completed", conclusion="failure")]
         items[2].update(status="queued", conclusion=None)
         api = FakeAPI(detail=run(status="queued", conclusion=None), job_list=items)
-        with self.assertRaisesRegex(gate.Rejected, "CI run 100: Format concluded failure"):
+        with self.assertRaisesRegex(gate.Rejected, "CI run 100: Format.*failure"):
             self.authorize(api)
+
+    def test_extra_jobs_must_also_succeed(self):
+        for conclusion in ('skipped', 'neutral', 'cancelled', 'failure'):
+            extra = dict(name='New job', status='completed', conclusion=conclusion)
+            with self.subTest(conclusion=conclusion), self.assertRaisesRegex(gate.Rejected, 'New job'):
+                self.authorize(FakeAPI(job_list=jobs() + [extra]))
+        with self.assertRaisesRegex(gate.WaitExpired, 'New job'):
+            self.authorize(FakeAPI(job_list=jobs() + [dict(name='New job', status='queued', conclusion=None)]))
 
     def test_each_mandatory_job_missing_failed_pending(self):
         for index, name in enumerate(gate.MANDATORY_JOBS):
@@ -503,13 +519,12 @@ class ReleaseCITests(unittest.TestCase):
 
     def test_job_names_match_actual_workflow(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("name: Quality Guardrails", workflow)
-        self.assertIn("name: Build & Test (${{ matrix.os }})", workflow)
-        self.assertIn("os: [ubuntu-latest, macos-latest]", workflow)
-        self.assertIn("name: Build & Test (windows-latest)", workflow)
-        self.assertIn("name: Windows ARM64 Release Configuration", workflow)
-        self.assertIn("name: Linux Release Build", workflow)
-        self.assertIn("Linux Release Build", gate.MANDATORY_JOBS)
+        names = re.findall(r'^    name: (.+)$', workflow, re.M)
+        names.remove('Build & Test (${{ matrix.os }})')
+        runners = re.search(r'^        os: \[(.+)\]$', workflow, re.M).group(1)
+        names.extend(f'Build & Test ({os.strip()})' for os in runners.split(','))
+        self.assertCountEqual(names, gate.MANDATORY_JOBS)
+        self.assertNotIn('Quality Guardrails', names)
 
 
 if __name__ == "__main__":

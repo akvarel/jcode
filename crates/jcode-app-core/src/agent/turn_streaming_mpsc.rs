@@ -13,7 +13,7 @@ use tool_handoff::{
     auto_background_allowed, incomplete_turn_stop, reload_interrupted_tool_result,
     wait_for_tool_handoff,
 };
-pub(super) use tool_handoff::{execute_with_background, has_user_prompt};
+pub(super) use tool_handoff::{execute_with_background, has_user_prompt, requires_receipt};
 #[path = "stream_request_preparation.rs"]
 mod stream_request_preparation;
 
@@ -271,18 +271,23 @@ impl Agent {
             // waiting for the provider stream.
             drop(cache_signature_messages);
             drop(ephemeral_signature_messages);
-            let mut usage = AttemptUsage::for_provider(self.provider.as_ref());
+            let mut usage = AttemptUsage::for_agent(self);
             let mut keepalive = stream_keepalive_ticker();
+            let hosted = crate::serverless_client::continuity::Tracking::new(
+                &self.session,
+                provider.name(),
+                lease.hosted.as_ref(),
+            )?;
             let mut stream = {
                 provider.set_session_id(&self.session.id);
                 provider.set_soft_interrupt_queue(self.soft_interrupt_queue());
-                let mut complete_future = std::pin::pin!(provider.complete_split(
+                let mut complete_future = std::pin::pin!(hosted.bind(provider.complete_split(
                     send_messages,
                     &tools,
                     &split_prompt.static_part,
                     &split_prompt.dynamic_part,
                     resume_session_id.as_deref(),
-                ));
+                )));
                 loop {
                     tokio::select! {
                         _ = keepalive.tick() => {
@@ -407,10 +412,10 @@ impl Agent {
             let mut sdk_tool_results: std::collections::HashMap<String, (String, bool)> =
                 std::collections::HashMap::new();
             let provider_name = self.provider.name().to_string();
-            let store_reasoning_content =
-                crate::provider::stores_reasoning_content_for_context(&provider_name);
-            let mut reasoning_content = String::new();
-            let mut reasoning_signature = String::new();
+            let store_reasoning_content = !self.provider.relays_remote_agent_activity()
+                && crate::provider::stores_reasoning_content_for_context(&provider_name);
+            let mut reasoning =
+                crate::message::StreamedReasoning::new(&provider_name, store_reasoning_content);
             // Whether a live reasoning region is currently streaming to the client.
             // Raw reasoning deltas are sent as `ReasoningDelta`; the client owns the
             // dim/italic styling and live partial-line rendering. We close the region
@@ -489,7 +494,7 @@ impl Agent {
                         || !tool_calls.is_empty()
                         || !streaming_tools.is_empty()
                         || reasoning_open
-                        || !reasoning_content.is_empty()
+                        || !reasoning.text().is_empty()
                         || !provider_native_items.is_empty();
                     if !saw_message_end
                         && !self.provider.owns_agent_loop()
@@ -524,6 +529,7 @@ impl Agent {
                     &mut text_content,
                     &mut tool_calls,
                     &mut sdk_tool_results,
+                    Some(&event_tx),
                 ) {
                     Ok(event) => event,
                     Err(e) if self.provider.owns_agent_loop() => {
@@ -573,7 +579,7 @@ impl Agent {
                                 || !tool_calls.is_empty()
                                 || !streaming_tools.is_empty()
                                 || reasoning_open
-                                || !reasoning_content.is_empty()
+                                || !reasoning.text().is_empty()
                             {
                                 let _ = event_tx.send(ServerEvent::RetryRollback {
                                     attempt: context_limit_retries + 1,
@@ -588,7 +594,7 @@ impl Agent {
                                 || !tool_calls.is_empty()
                                 || !streaming_tools.is_empty()
                                 || reasoning_open
-                                || !reasoning_content.is_empty()
+                                || !reasoning.text().is_empty()
                                 || !provider_native_items.is_empty();
                             match self
                                 .wait_for_network_recovery_mpsc(
@@ -637,11 +643,11 @@ impl Agent {
                             phase: crate::message::ConnectionPhase::Streaming.to_string(),
                         });
                     }
-                    StreamEvent::ThinkingEnd => {}
+                    StreamEvent::ThinkingEnd => {
+                        reasoning.end_block(text_content.len(), &mut provider_native_items);
+                    }
                     StreamEvent::ThinkingSignatureDelta(signature) => {
-                        if store_reasoning_content {
-                            reasoning_signature.push_str(&signature);
-                        }
+                        reasoning.push_signature(&signature);
                     }
                     StreamEvent::ThinkingDelta(thinking_text) => {
                         // Always stream reasoning to clients. Whether to *render*
@@ -666,7 +672,7 @@ impl Agent {
                         }
                         // Always capture reasoning text so it can be persisted as a
                         // history-only trace, regardless of provider replay support.
-                        reasoning_content.push_str(&thinking_text);
+                        reasoning.push_text(&thinking_text);
                     }
                     StreamEvent::ThinkingDone { duration_secs } => {
                         if reasoning_open {
@@ -700,73 +706,52 @@ impl Agent {
                                 duration_secs: None,
                             });
                         }
-                        // Render as a regular tool row: start, input, exec, done.
-                        use jcode_message_types::provider_native::ProviderNativeToolEvent;
-                        let already_open =
-                            jcode_message_types::provider_native::provider_native_display(
-                                &provider, &item,
-                            )
-                            .is_some_and(|display| provider_native_tracker.is_started(&display.id));
-                        match provider_native_tracker.observe(&provider, &item) {
-                            Some(ProviderNativeToolEvent::Started { id, name, input }) => {
+                        use jcode_message_types::provider_native::{
+                            PROVIDER_NATIVE_OPENAI, provider_native_display,
+                        };
+                        if let Some(display) = provider_native_display(&provider, &item) {
+                            let already_open = provider_native_tracker.is_started(&display.id);
+                            let display = provider_native_tracker.track_display(display);
+                            if !already_open {
                                 let _ = event_tx.send(ServerEvent::ToolStart {
-                                    id: id.clone(),
-                                    name: name.clone(),
+                                    id: display.id.clone(),
+                                    name: display.name.clone(),
                                 });
-                                let _ = event_tx.send(ServerEvent::ToolInput {
-                                    id: Some(id.clone()),
-                                    delta: input.to_string(),
-                                });
-                                let _ = event_tx.send(ServerEvent::ToolExec { id, name });
+                                tool_id_to_name.insert(display.id.clone(), display.name.clone());
                             }
-                            Some(ProviderNativeToolEvent::Completed {
-                                id,
-                                name,
-                                input,
-                                output,
-                                is_error,
-                            }) => {
-                                if already_open
-                                    && provider == jcode_message_types::provider_native::PROVIDER_NATIVE_OPENAI
+                            // ToolInput is append-only and ToolExec closes the argument
+                            // stream. OpenAI's added snapshot is a timing signal, not
+                            // the authoritative input. Anthropic sends input at start.
+                            let input_ready = if provider == PROVIDER_NATIVE_OPENAI {
+                                display.output.is_some()
+                            } else {
+                                !already_open
+                            };
+                            if input_ready {
+                                if let Some(input) = display.input
+                                    && !input.is_null()
+                                    && !input.as_object().is_some_and(|o| o.is_empty())
                                 {
-                                    // OpenAI only supplies action/query metadata in
-                                    // the final snapshot, after execution started.
                                     let _ = event_tx.send(ServerEvent::ToolInput {
-                                        id: Some(id.clone()),
+                                        id: Some(display.id.clone()),
                                         delta: input.to_string(),
                                     });
                                 }
-                                if !already_open {
-                                    // Result without a start (e.g. OpenAI items
-                                    // arrive whole): open the row first.
-                                    let _ = event_tx.send(ServerEvent::ToolStart {
-                                        id: id.clone(),
-                                        name: name.clone(),
-                                    });
-                                    let _ = event_tx.send(ServerEvent::ToolInput {
-                                        id: Some(id.clone()),
-                                        delta: input.to_string(),
-                                    });
-                                    let _ = event_tx.send(ServerEvent::ToolExec {
-                                        id: id.clone(),
-                                        name: name.clone(),
-                                    });
-                                }
-                                let _ = event_tx.send(ServerEvent::ToolDone {
-                                    id,
-                                    name,
-                                    output,
-                                    error: is_error.then(|| "Provider tool error".to_string()),
+                                let _ = event_tx.send(ServerEvent::ToolExec {
+                                    id: display.id.clone(),
+                                    name: display.name.clone(),
                                 });
                             }
-                            None => {}
-                        }
-                        if let Some(display) =
-                            jcode_message_types::provider_native::provider_native_display(
-                                &provider, &item,
-                            )
-                        {
-                            tool_id_to_name.insert(display.id, display.name);
+                            if let Some(output) = display.output {
+                                let _ = event_tx.send(ServerEvent::ToolDone {
+                                    id: display.id,
+                                    name: display.name,
+                                    output,
+                                    error: display
+                                        .is_error
+                                        .then(|| "Provider tool error".to_string()),
+                                });
+                            }
                         }
                         provider_native_items.push(text_content.len(), provider, item);
                     }
@@ -915,6 +900,7 @@ impl Agent {
                             &mut text_content,
                             &mut tool_calls,
                             &mut sdk_tool_results,
+                            Some(&event_tx),
                         )?;
                     }
                     StreamEvent::GeneratedImage {
@@ -970,7 +956,6 @@ impl Agent {
                         cache_creation_input_tokens,
                     } => {
                         let accepted = usage.observe(
-                            self,
                             &mut usage_recorder,
                             input_tokens,
                             output_tokens,
@@ -1009,9 +994,15 @@ impl Agent {
                         content,
                         display_role,
                         client_ids,
+                        local_attachments,
                     } => {
-                        let event =
-                            self.record_relayed_soft_interrupt(content, display_role, client_ids);
+                        let event = self.record_relayed_soft_interrupt(
+                            &hosted,
+                            content,
+                            display_role,
+                            client_ids,
+                            local_attachments.0,
+                        );
                         let _ = event_tx.send(event);
                     }
                     StreamEvent::ConnectionPhase { phase } => {
@@ -1053,6 +1044,7 @@ impl Agent {
                         if let StreamEvent::ServingRoute { auth_method, .. } = event {
                             serving_auth = Some(auth_method);
                         }
+                        usage.observe_mobile_model(model, serving_auth);
                         // Only a provider's response model can refine usage.
                         // The accepted request is for display, never a pin.
                         if let Some(model) = jcode_provider_core::display_response_model(model) {
@@ -1113,8 +1105,7 @@ impl Agent {
                         tool_id_to_name.clear();
                         sdk_tool_results.clear();
                         generated_image_contexts.clear();
-                        reasoning_content.clear();
-                        reasoning_signature.clear();
+                        reasoning.clear();
                         reasoning_open = false;
                         provider_native_items.clear();
                         provider_native_tracker.clear();
@@ -1175,8 +1166,7 @@ impl Agent {
                         encrypted_content,
                         status,
                     } => {
-                        if store_reasoning_content && !self.provider.relays_remote_agent_activity()
-                        {
+                        if store_reasoning_content {
                             provider_native_items.push_openai_reasoning(
                                 text_content.len(),
                                 id,
@@ -1264,7 +1254,12 @@ impl Agent {
                 );
                 continue 'turn_loop;
             }
-            self.checkpoint_receipts(&mut text_content, &mut tool_calls, &mut sdk_tool_results)?;
+            self.checkpoint_receipts(
+                &mut text_content,
+                &mut tool_calls,
+                &mut sdk_tool_results,
+                Some(&event_tx),
+            )?;
             if self.is_graceful_shutdown() {
                 break 'turn_loop;
             }
@@ -1280,25 +1275,8 @@ impl Agent {
             context_limit_retries = 0;
             network_recovery.record_success();
 
-            let api_elapsed = api_start.elapsed();
-            let [
-                usage_input,
-                usage_output,
-                usage_cache_read,
-                usage_cache_creation,
-            ] = usage.counters();
-            logging::info(&format!(
-                "API call complete in {:.2}s (input={} output={} cache_read={} cache_write={})",
-                api_elapsed.as_secs_f64(),
-                usage_input.unwrap_or(0),
-                usage_output.unwrap_or(0),
-                usage_cache_read.unwrap_or(0),
-                usage_cache_creation.unwrap_or(0),
-            ));
-            log_agent_provider_stream_lifecycle(
-                logging::LogLevel::Info,
+            let api_elapsed = usage.log_complete(
                 self,
-                "stream_complete",
                 api_start,
                 vec![
                     ("mode", "mpsc".to_string()),
@@ -1307,10 +1285,6 @@ impl Agent {
                         "stop_reason",
                         stop_reason.clone().unwrap_or_else(|| "none".to_string()),
                     ),
-                    ("input_tokens", usage_input.unwrap_or(0).to_string()),
-                    ("output_tokens", usage_output.unwrap_or(0).to_string()),
-                    ("cache_read", usage_cache_read.unwrap_or(0).to_string()),
-                    ("cache_write", usage_cache_creation.unwrap_or(0).to_string()),
                 ],
             );
 
@@ -1327,20 +1301,14 @@ impl Agent {
             if let Some(event) = final_usage {
                 let _ = event_tx.send(event);
             }
-            if !usage.is_empty() {
-                self.record_attempt_metrics(&usage).await;
-
-                // Native compaction is applied and announced below, after
-                // usage. Attribute this response's cache refresh now using
-                // evidence from the completed stream, not the later event or
-                // a heuristic based on a smaller prompt. RetryRollback clears
-                // this item, so discarded attempts cannot explain a real miss.
-                if openai_native_compaction.is_some() {
-                    self.kv_cache_monitor.note_provider_compaction();
-                }
-                if let Some(miss) = self.finish_kv_cache_monitor_request(&usage) {
-                    let _ = event_tx.send(miss);
-                }
+            self.record_attempt_metrics(&usage).await;
+            // Attribute a refresh to this stream's native compaction before
+            // applying it below. Even a silent completion retires the prefix.
+            if openai_native_compaction.is_some() {
+                self.kv_cache_monitor.note_provider_compaction();
+            }
+            if let Some(miss) = self.finish_kv_cache_monitor_request(&usage) {
+                let _ = event_tx.send(miss);
             }
 
             self.last_usage = usage.snapshot();
@@ -1384,30 +1352,28 @@ impl Agent {
                 });
             }
             if !self.provider.relays_remote_agent_activity() {
-                crate::message::push_reasoning_blocks(
-                    &mut content_blocks,
-                    &provider_name,
-                    &reasoning_content,
-                    Some(&reasoning_signature),
-                    store_reasoning_content,
-                );
+                reasoning.append_remaining(&mut content_blocks);
             }
             for tc in &tool_calls {
                 content_blocks.push(tc.to_tool_use_block());
             }
 
+            let hosted_reply = hosted.reply_id(&self.session)?;
             let assistant_message_id = if !content_blocks.is_empty() {
                 crate::telemetry::record_assistant_response();
                 let token_usage = self.stored_token_usage(&usage, api_elapsed);
                 let message_id =
                     self.add_message_ext(Role::Assistant, content_blocks, None, token_usage);
+                let message_id = hosted.bind_reply(&mut self.session, message_id, hosted_reply);
                 self.push_embedding_snapshot_if_semantic(&text_content);
                 self.session.save()?;
                 self.record_model_turn_usage(&usage_turn_id);
                 Some(message_id)
             } else {
+                self.session.record_omitted_response()?;
                 None
             };
+            hosted.delivered(&self.session);
 
             if let Some((encrypted_content, compacted_count, native_pre_tokens, native_trigger)) =
                 openai_native_compaction.take()
@@ -1519,14 +1485,14 @@ impl Agent {
                             && let Some(notice) = Self::provider_guardrail_notice(
                                 stop_reason.as_deref(),
                                 text_content.trim().is_empty(),
-                                !reasoning_content.trim().is_empty(),
+                                !reasoning.text().trim().is_empty(),
                             )
                         {
                             logging::warn(&format!(
                                 "{}: turn ended with no visible output (stop_reason={:?}, reasoning_chars={})",
                                 Self::empty_turn_log_event(stop_reason.as_deref()),
                                 stop_reason,
-                                reasoning_content.len()
+                                reasoning.text().len()
                             ));
                             let _ = event_tx.send(ServerEvent::ProviderGuardrail {
                                 stop_reason: stop_reason.clone(),
@@ -1682,22 +1648,18 @@ impl Agent {
                 }
                 let tool_start = Instant::now();
 
-                let foreground = tool_handoff::requires_receipt(self.session_id(), &tc.name);
+                let foreground = requires_receipt(self.session_id(), &tc.name);
                 // Spawn independently so eligible Alt+B handoffs keep running.
-                let registry_clone = self.registry.clone();
-                let tool_name_for_spawn = tc.name.clone();
-                let tool_input_for_spawn = tc.input.clone();
-                let tool_handle = crate::runtime_activity::spawn_session(
-                    &self.session.id,
-                    crate::tool::inline_html::for_call(&self.session.id, &tc.name, async move {
-                        registry_clone
-                            .execute(&tool_name_for_spawn, tool_input_for_spawn, ctx)
-                            .await
-                    }),
-                )
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Session transfer in progress; tool not accepted")
-                })?;
+                let tool_handoff::SpawnedTool {
+                    handle: mut tool_handle,
+                    bash_handoff,
+                } = tool_handoff::spawn_tool(
+                    self.registry.clone(),
+                    &tc.name,
+                    tc.input.clone(),
+                    ctx,
+                    foreground,
+                )?;
 
                 // Reset background signal before waiting
                 self.background_tool_signal.reset();
@@ -1708,51 +1670,48 @@ impl Agent {
                 let foreground_budget = tool_handoff::foreground_budget();
                 let allow_background = !foreground && auto_background_allowed(&tc.name, &tc.input);
                 let waiting = !foreground && tool_handoff::is_bg_wait(&tc.name, &tc.input);
-                let allow_reload_handoff = tc.name == "bash";
-                let tool_result;
-                let mut automatic_background = false;
-                let mut prompt_background = false;
-                let mut tool_handle = tokio_util::task::AbortOnDropHandle::new(tool_handle);
+                let mut handoff_reason = String::new();
                 let running_tool_guard = (!foreground).then(|| {
                     crate::running_tool_registry::register(self.session_id(), &tc.id, &tc.name)
                 });
-                tokio::select! {
+                let mut tool_result = tokio::select! {
                     biased;
-                    res = &mut tool_handle => {
-                        tool_result = Some(tool_handoff::joined_tool(res));
-                    }
+                    res = &mut tool_handle => Some(tool_handoff::joined_tool(res)),
                     _ = shutdown_signal.notified(), if foreground => {
                         tool_handle.abort();
-                        tool_result = Some(Err(crate::tool::remote_exec::UnknownToolOutcome::new(
+                        Some(Err(crate::tool::remote_exec::UnknownToolOutcome::new(
                             "Tool wait interrupted before its receipt arrived."
-                        ).into()));
+                        ).into()))
                     }
                     automatic = wait_for_tool_handoff(&bg_signal, &shutdown_signal, allow_background, foreground_budget), if !foreground => {
-                        automatic_background = automatic;
-                        if self.is_graceful_shutdown() && allow_reload_handoff {
-                            tool_result = match tokio::time::timeout(
-                                Duration::from_millis(750),
-                                &mut tool_handle,
-                            )
-                            .await
-                            {
-                                Ok(res) => Some(tool_handoff::joined_tool(res)),
-                                Err(_) => None,
-                            };
+                        handoff_reason = if automatic {
+                            tool_handoff::automatic_handoff_reason(foreground_budget)
                         } else {
-                            tool_result = None;
-                        }
+                            "by the user".to_string()
+                        };
+                        None
                     }
                     _ = tool_handoff::user_prompt(self.session_id(), &self.soft_interrupt_queue), if allow_background || waiting => {
                         if allow_background {
-                            prompt_background = true;
-                            tool_result = None;
+                            handoff_reason = tool_handoff::PROMPT_REASON.to_string();
+                            None
                         } else {
-                            tool_result = Some(Ok(tool_handoff::stop_wait(&tool_handle)));
+                            Some(Ok(tool_handoff::stop_wait(&tool_handle)))
                         }
                     }
                 };
                 drop(running_tool_guard);
+
+                if tool_result.is_none()
+                    && let Some(request) = bash_handoff
+                {
+                    if !self.is_graceful_shutdown() {
+                        let _ = request.send(std::mem::take(&mut handoff_reason));
+                        self.background_tool_signal.reset();
+                    }
+                    tool_result =
+                        tool_handoff::join_bash_handoff(&mut tool_handle, &shutdown_signal).await;
+                }
 
                 self.unlock_tools_if_needed(&tc.name);
                 let tool_elapsed = tool_start.elapsed();
@@ -1895,17 +1854,10 @@ impl Agent {
                         )
                         .await;
 
-                    let reason = if prompt_background {
-                        tool_handoff::PROMPT_REASON.to_string()
-                    } else if automatic_background {
-                        tool_handoff::automatic_handoff_reason(foreground_budget)
-                    } else {
-                        "by the user".to_string()
-                    };
                     let bg_msg = format!(
                         "Tool '{}' was moved to background {} (task_id: {}).\n\n{}",
                         tc.name,
-                        reason,
+                        handoff_reason,
                         bg_info.task_id,
                         crate::tool::BACKGROUND_WAIT_GUIDANCE
                     );
@@ -1989,6 +1941,7 @@ pub fn take_relayed_round(
     text: &mut String,
     tool_calls: &mut Vec<ToolCall>,
     results: &mut std::collections::HashMap<String, (String, bool)>,
+    mut attach: impl FnMut(&ToolCall, &mut crate::tool::ToolOutput),
 ) -> Option<(Vec<ContentBlock>, Vec<ContentBlock>)> {
     if results.is_empty() || !tool_calls.iter().any(|tc| results.contains_key(&tc.id)) {
         return None;
@@ -2009,11 +1962,18 @@ pub fn take_relayed_round(
     for tc in &done {
         assistant.push(tc.to_tool_use_block());
         let (content, is_error) = results.remove(&tc.id).unwrap_or_default();
-        user.push(ContentBlock::ToolResult {
-            tool_use_id: tc.id.clone(),
-            content: cap_sdk_tool_content_for_history(&tc.name, content),
-            is_error: is_error.then_some(true),
-        });
+        let content = cap_sdk_tool_content_for_history(&tc.name, content);
+        if is_error {
+            user.push(ContentBlock::ToolResult {
+                tool_use_id: tc.id.clone(),
+                content,
+                is_error: Some(true),
+            });
+        } else {
+            let mut output = crate::tool::ToolOutput::new(content);
+            attach(tc, &mut output);
+            user.extend(tool_output_to_content_blocks(tc.id.clone(), output));
+        }
     }
     Some((assistant, user))
 }

@@ -1,9 +1,13 @@
-//! One row per session, with the accounting columns kept visible on small terminals.
+//! One row per session, keeping errors and accounting visible on small terminals.
 use super::*;
 use unicode_width::UnicodeWidthStr;
 
 mod accounts;
 pub(super) mod order;
+mod versions;
+pub(super) use versions::{newest_baseline, semver_label};
+mod viewport;
+pub(super) use viewport::Viewport;
 
 pub(super) fn account_age(now: u64, created: Option<u64>) -> String {
     match created
@@ -89,11 +93,16 @@ pub(super) fn closed_status_color(
         && u.tokens.is_none()
         && u.input_tokens.is_none()
         && u.output_tokens.is_none();
-    if u.last_error.is_some() || never_answered {
-        BAD
-    } else {
-        MUTED
+    if let Some(error) = &u.last_error {
+        if error.later_reply {
+            return MUTED;
+        }
+        return match errors::State::of(error) {
+            errors::State::Resolved | errors::State::Cancelled => MUTED,
+            _ => errors::color(error),
+        };
     }
+    if never_answered { BAD } else { MUTED }
 }
 
 const INPUT_COLOR: ratatui::style::Color = INPUT_TINT;
@@ -103,6 +112,33 @@ const ROUTE_SEP: char = '\u{1f}';
 
 struct Columns([usize; 21]);
 
+struct RowColors {
+    status: ratatui::style::Color,
+    error: ratatui::style::Color,
+    route: ratatui::style::Color,
+    hours: ratatui::style::Color,
+    versions: [ratatui::style::Color; 2],
+}
+
+impl RowColors {
+    const HEADER: Self = Self {
+        status: HEADER,
+        error: HEADER,
+        route: MUTED,
+        hours: MUTED,
+        versions: [MUTED; 2],
+    };
+}
+
+// Most spaces in a row are separators and short runs of column padding.
+fn gap(width: usize) -> ratatui::text::Span<'static> {
+    const SPACES: &str = "                                                                ";
+    match SPACES.get(..width) {
+        Some(text) => ratatui::text::Span::styled(text, Style::default().fg(MUTED)),
+        None => s(" ".repeat(width), MUTED),
+    }
+}
+
 /// Display order: the runtime kind sits right after session status and the
 /// client build provenance, main-branch and auto-update flags right after versions.
 const ORDER: [usize; 21] = [
@@ -111,84 +147,70 @@ const ORDER: [usize; 21] = [
 
 impl Columns {
     fn new(width: usize) -> Self {
-        // Keep versions, plan, and prompt on one row at normal terminal sizes.
-        let (status, email, versions, plan, dir) = match width {
-            148.. => (16, 25, 16, 10, 10),
-            110.. => (10, 25, 15, 10, 0),
-            86.. => (14, 10, 19, 10, 0),
-            72.. => (13, 0, 19, 10, 0),
-            _ => (12, 0, 0, 0, 0),
-        };
-        let os = if width >= 72 { 5 } else { 0 };
-        let (hours, sub) = if width >= 180 { (16, 14) } else { (0, 0) };
-        let exec = if width >= 150 { 16 } else { 0 };
-        let hardware = if width >= 210 { 13 } else { 0 };
-        let tokens = if width >= 110 { 11 } else { 13 };
-        let runtime = if width >= 200 { 10 } else { 0 };
-        let resources = if width >= 150 { 16 } else { 0 };
-        let fixed = [
-            status, email, versions, tokens, 9, plan, os, dir, hours, sub, exec, hardware, runtime,
-        ];
-        // The build column only appears when the error preview can spare it.
-        let spare = width
-            .saturating_sub(fixed.iter().sum::<usize>() + fixed.iter().filter(|&&w| w > 0).count())
-            / 3;
-        let build = if width >= 200 && spare.min(46) >= runtime + 1 + 12 + 11 {
-            11
+        // Reserve LAST ERROR first even though it's painted last.
+        // In the compact email layout, shift three cells from the status and
+        // cost labels to the error message, keeping their combined width fixed.
+        let (status, estimate, error) = if (78..120).contains(&width) {
+            (10, 7, 15)
         } else {
-            0
+            (11, 9, 12)
         };
-        let fixed = [
-            status, email, versions, tokens, 9, plan, os, dir, hours, sub, exec, hardware, runtime,
-            build,
-        ];
-        let gaps = fixed.iter().filter(|&&w| w > 0).count() + 1;
-        let free = width.saturating_sub(fixed.iter().sum::<usize>() + gaps);
-        // Make room for an error preview without crowding out accounting on small terminals.
-        // Main-branch and auto-update flags sit next to the client version.
-        let (main, auto) = if width >= 148 { (4, 4) } else { (0, 0) };
-        // Runtime, build, and flag columns borrow from the error preview, not the prompt.
-        let borrowed = [runtime, build, main, auto, resources]
-            .iter()
-            .map(|&w| w + usize::from(w > 0))
-            .sum::<usize>();
-        let free = free + borrowed;
-        let error = if width >= 110 {
-            (free / 3).clamp(11, 46).saturating_sub(borrowed).max(11)
-        } else {
-            0
-        };
-        let free = free - borrowed;
-        let free = free.saturating_sub(error + usize::from(error > 0));
-        let route = if width >= 110 && free >= 23 {
-            (free * 2 / 3).max(14)
-        } else {
-            free.div_ceil(2)
+        let mut cells = [0; 21];
+        cells[0] = width.min(status);
+        cells[14] = width.saturating_sub(cells[0] + 1).min(error);
+        let mut spare = width.saturating_sub(cells[0] + 1 + cells[14]);
+
+        // Grow in priority order, independent of display order. A new column
+        // costs one separator. Widening an existing column costs only the delta.
+        for (column, target) in [
+            (3, 11),       // tokens
+            (4, estimate), // API estimate
+            (6, 9),        // prompt
+            (5, 10),       // model and provider
+            (1, 10),       // email
+            (2, 15),       // runtime/client
+            (7, 4),        // plan
+            (1, 25),       // full email and age
+            (7, 10),       // plan title
+            (8, 5),        // OS
+            (5, 17),       // full route headings
+            (19, 16),      // CPU, memory and disk
+            (9, 10),       // directory
+            (0, 16),       // detailed status
+            (10, 16),      // hours
+            (14, 20),      // more error context before secondary diagnostics
+            (6, 18),       // longer prompt
+            (11, 12),      // subscription
+            (17, 4),       // main
+            (18, 4),       // auto-update
+            (15, 10),      // runtime kind
+            (12, 16),      // executor
+            (13, 11),      // EC2 estimate
+            (16, 11),      // build
+        ] {
+            let cost = target - cells[column] + usize::from(cells[column] == 0);
+            if cost > spare {
+                break;
+            }
+            cells[column] = target;
+            spare -= cost;
         }
-        .min(44);
-        Self([
-            status,
-            email,
-            versions,
-            tokens,
-            9,
-            route,
-            free - route,
-            plan,
-            os,
-            dir,
-            hours,
-            sub,
-            exec,
-            hardware,
-            error,
-            runtime,
-            build,
-            main,
-            auto,
-            resources,
-            0,
-        ])
+
+        // Share spare space among visible previews. Let the prompt take all
+        // remaining space once the route and error previews reach their caps.
+        if cells[5] != 0 {
+            let route = (spare / 3).min(44 - cells[5]);
+            cells[5] += route;
+            spare -= route;
+        }
+        if cells[6] == 0 {
+            cells[14] += spare;
+        } else {
+            let extra_error = spare.div_ceil(2).min(46 - cells[14]);
+            cells[14] += extra_error;
+            cells[6] += spare - extra_error;
+        }
+        Self(cells)
     }
 
     fn environments(width: usize) -> Self {
@@ -234,11 +256,8 @@ impl Columns {
         cells: [&str; 21],
         width: usize,
         heading: bool,
-        color: ratatui::style::Color,
-        route_color: ratatui::style::Color,
-        hours_color: ratatui::style::Color,
+        colors: RowColors,
         prompt_count: Option<u64>,
-        version_colors: [ratatui::style::Color; 2],
     ) -> Line<'static> {
         let mut spans = Vec::with_capacity(48);
         let show_age = self.0[1] >= 19;
@@ -248,7 +267,7 @@ impl Columns {
                 continue;
             }
             if !spans.is_empty() {
-                spans.push(s(" ", MUTED));
+                spans.push(gap(1));
             }
             if !heading
                 && i == 6
@@ -271,9 +290,9 @@ impl Columns {
                         clip_str(value, remaining - 1)
                     };
                     let pad = remaining - 1 - preview.width();
-                    spans.push(s(" ", MUTED));
+                    spans.push(gap(1));
                     spans.push(s(preview, INK));
-                    spans.push(s(" ".repeat(pad), MUTED));
+                    spans.push(gap(pad));
                 }
                 continue;
             }
@@ -292,7 +311,7 @@ impl Columns {
                         if w == 0 {
                             break;
                         }
-                        spans.push(s(" ", MUTED));
+                        spans.push(gap(1));
                     }
                     let text = clip_str(text, w);
                     let pad = w.saturating_sub(text.width());
@@ -300,11 +319,11 @@ impl Columns {
                         (true, _) => HEADER,
                         _ if text == "-" => MUTED,
                         (false, 0) => model_color(model),
-                        _ => route_color,
+                        _ => colors.route,
                     };
                     spans.push(if heading { bold(text, fg) } else { s(text, fg) });
                     if pad != 0 {
-                        spans.push(s(" ".repeat(pad), MUTED));
+                        spans.push(gap(pad));
                     }
                 }
                 continue;
@@ -322,16 +341,16 @@ impl Columns {
                     },
                 )),
                 (false, 2) if let Some((runtime, client)) = text.split_once('/') => {
-                    spans.push(s(runtime, version_colors[0]));
+                    spans.push(s(runtime, colors.versions[0]));
                     spans.push(s("/", MUTED));
-                    spans.push(s(client, version_colors[1]));
+                    spans.push(s(client, colors.versions[1]));
                 }
                 (false, 3)
                     if let Some((input, output)) = text.split_once(' ')
                         && input.ends_with('↑') =>
                 {
                     spans.push(s(input, token_volume_color(input, INPUT_STEPS)));
-                    spans.push(s(" ", MUTED));
+                    spans.push(gap(1));
                     spans.push(s(output, token_volume_color(output, OUTPUT_STEPS)));
                 }
                 (false, _) => {
@@ -339,24 +358,24 @@ impl Columns {
                         MUTED
                     } else {
                         match i {
-                            0 => color,
+                            0 => colors.status,
                             1 => age_color(age),
                             3 => token_volume_color(value, INPUT_STEPS),
                             4 => cost_volume_color(value),
                             13 => COST_COLOR,
                             16 => build_color(value),
                             17 | 18 => flag_color(value),
-                            5 => route_color,
+                            5 => colors.route,
                             7 | 12 => ACCENT,
                             8 => INPUT_COLOR,
                             9 => HEADER,
-                            10 => hours_color,
+                            10 => colors.hours,
                             11 => match value {
                                 "free" => WARN,
                                 "plus" | "pro" | "max" | "ultra" | "flagship" => GOOD,
                                 _ => ACCENT,
                             },
-                            14 => BAD,
+                            14 => colors.error,
                             15 => ACCENT,
                             19 => resource_color(value),
                             _ => INK,
@@ -366,7 +385,7 @@ impl Columns {
                 }
             }
             if pad != 0 {
-                spans.push(s(" ".repeat(pad), MUTED));
+                spans.push(gap(pad));
             }
             if i == 1 && show_age {
                 let cell = format!(" {:<4}", clip_str(age, 4));
@@ -379,13 +398,6 @@ impl Columns {
         }
         fit_line(spans, width)
     }
-}
-
-pub(super) fn semver_label(raw: &str) -> Option<&str> {
-    let raw = raw.trim();
-    let value = raw.strip_prefix('v').unwrap_or(raw);
-    semver::Version::parse(value).ok()?;
-    Some(value.split_once('+').map_or(value, |(core, _)| core))
 }
 
 /// Self-reported build provenance carried as semver build metadata on the
@@ -495,87 +507,6 @@ fn os_label(raw: &str) -> &str {
     }
 }
 
-fn freshness(raw: Option<&str>, baseline: Option<&str>) -> ratatui::style::Color {
-    let parse = |s: Option<&str>| {
-        s.and_then(semver_label)
-            .and_then(|v| semver::Version::parse(v).ok())
-    };
-    let (Some(version), Some(stable)) = (parse(raw), parse(baseline)) else {
-        return MUTED;
-    };
-    if !stable.pre.is_empty() {
-        return MUTED;
-    }
-    // Green when at or ahead of the latest release at the time, then yellow,
-    // orange, red as the client falls further behind.
-    if version.cmp_precedence(&stable) != std::cmp::Ordering::Less {
-        return GOOD;
-    }
-    let minors_behind = if version.major < stable.major {
-        u64::MAX
-    } else {
-        stable.minor.saturating_sub(version.minor)
-    };
-    match minors_behind {
-        0 => WARN,
-        1 => ratatui::style::Color::Rgb(255, 150, 90),
-        _ => BAD,
-    }
-}
-
-/// Newest stable release any session observed, used when a session's own
-/// baseline is unknown (gateway had no fresh release info at the time).
-pub(super) fn newest_baseline(snap: &GatewayStatusSnapshot) -> Option<&str> {
-    snap.session_usage
-        .iter()
-        .filter_map(|u| u.stable_version_at_use.as_deref())
-        .max_by_key(|v| semver_label(v).and_then(|v| semver::Version::parse(v).ok()))
-}
-
-#[test]
-fn freshness_uses_release_at_acceptance_not_lexical_order_or_build_metadata() {
-    for (version, color) in [
-        ("1.10.0+build", GOOD),
-        ("1.10.1", GOOD),
-        ("1.9.3", ratatui::style::Color::Rgb(255, 150, 90)),
-        ("1.8.0", BAD),
-        ("0.99.0", BAD),
-        ("1.11.0-dev", GOOD),
-        ("1.10.0-rc.1", WARN),
-        ("012345abc", MUTED),
-    ] {
-        assert_eq!(freshness(Some(version), Some("1.10.0")), color);
-    }
-    assert_eq!(freshness(Some("1.0.0"), None), MUTED);
-}
-
-fn version_pair(runtime: Option<&str>, client: Option<&str>, width: usize) -> String {
-    let (r, c) = (
-        runtime.and_then(semver_label).unwrap_or("-"),
-        client.and_then(semver_label).unwrap_or("-"),
-    );
-    let budget = width.saturating_sub(1);
-    let left = budget
-        .saturating_sub(c.width().min(budget / 2))
-        .min(r.width());
-    format!("{}/{}", clip_str(r, left), clip_str(c, budget - left))
-}
-
-#[test]
-fn paired_versions_keep_order_and_unknowns() {
-    assert_eq!(
-        version_pair(Some("v1.4.0"), Some("v1.5.0"), 19),
-        "1.4.0/1.5.0"
-    );
-    assert_eq!(version_pair(None, Some("1.5.0"), 19), "-/1.5.0");
-    assert_eq!(version_pair(Some("ba4233477"), None, 19), "-/-");
-    assert_eq!(version_pair(None, None, 19), "-/-");
-    assert_eq!(
-        version_pair(Some("1.5.0-preview.12"), Some("1.4.0"), 12),
-        "1.5.0…/1.4.0"
-    );
-}
-
 #[test]
 fn accounting_values_use_distinct_colors_and_unknowns_stay_neutral() {
     let draw = |tokens, cost| {
@@ -587,11 +518,11 @@ fn accounting_values_use_distinct_colors_and_unknowns_stay_neutral() {
             ],
             120,
             false,
-            GOOD,
-            MUTED,
-            MUTED,
+            RowColors {
+                status: GOOD,
+                ..RowColors::HEADER
+            },
             None,
-            [MUTED; 2],
         )
     };
     let line = draw("12K↑ 840↓", "$0.083");
@@ -623,7 +554,7 @@ fn compact_tokens(n: u64) -> String {
         let whole = (n + scale / 2) / scale;
         if whole < 1000 {
             let tenths = (n * 10 + scale / 2) / scale;
-            return if tenths < 1000 && tenths % 10 != 0 {
+            return if tenths < 1000 && !tenths.is_multiple_of(10) {
                 format!("{}.{}{suffix}", tenths / 10, tenths % 10)
             } else {
                 format!("{whole}{suffix}")
@@ -743,19 +674,39 @@ fn quota_hours(seconds: u64) -> String {
         return "<0.1h".into();
     }
     let tenths = seconds / 360;
-    if tenths % 10 == 0 {
+    if tenths.is_multiple_of(10) {
         format!("{}h", tenths / 10)
     } else {
         format!("{}.{}h", tenths / 10, tenths % 10)
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SessionPage {
     Activity,
     Accounts,
     Environments,
 }
+
+#[derive(Clone, Copy)]
+pub(super) struct TableView {
+    page: SessionPage,
+    cursor: usize,
+    focused: bool,
+    now: u64,
+}
+
+impl SessionPage {
+    pub(super) fn view(self, cursor: usize, focused: bool, now: u64) -> TableView {
+        TableView {
+            page: self,
+            cursor,
+            focused,
+            now,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn session_lines(
     snap: &GatewayStatusSnapshot,
@@ -769,10 +720,7 @@ pub(super) fn session_lines(
         &Snapshot::prepare(snap.clone()),
         width,
         height,
-        cursor,
-        focused,
-        now,
-        SessionPage::Activity,
+        SessionPage::Activity.view(cursor, focused, now),
         None,
     )
     .0
@@ -791,10 +739,7 @@ pub(super) fn account_lines(
         &Snapshot::prepare(snap.clone()),
         width,
         height,
-        cursor,
-        focused,
-        now,
-        SessionPage::Accounts,
+        SessionPage::Accounts.view(cursor, focused, now),
         None,
     )
     .0
@@ -807,93 +752,162 @@ pub(super) fn selected_session(snap: &Snapshot, cursor: usize) -> Option<(String
     Some((row.tenant.to_owned(), row.session.to_owned()))
 }
 
+#[cfg(test)]
 pub(super) fn render_session_rows(
     snap: &Snapshot,
     width: usize,
     height: usize,
-    cursor: usize,
-    focused: bool,
-    now: u64,
-    page: SessionPage,
+    view: TableView,
     host: Option<&AwsHostStatus>,
 ) -> (Vec<Line<'static>>, bool) {
-    let columns = match page {
-        SessionPage::Activity => Columns::new(width),
-        SessionPage::Accounts => Columns::accounts(width),
-        SessionPage::Environments => Columns::environments(width),
-    };
-    let mut lines = vec![columns.row(
-        "AGE",
-        [
-            "SESSION STATUS",
-            "TENANT EMAIL",
-            "RUNTIME/CLIENT",
-            "TOKENS",
-            "API EST $",
-            "MODEL\u{1f}PROVIDER",
-            "LAST PROMPT",
-            "PLAN TITLE",
-            if columns.0[8] < 7 { "OS" } else { "LOCAL OS" },
-            "DIR / REPO",
-            "HOURS LEFT/TOTAL",
-            "SUBSCRIPTION",
-            "EXEC ENV",
-            "EC2 EST $/H",
-            "LAST ERROR",
-            "RUNTIME",
-            "BUILD",
-            "MAIN",
-            "AUTO",
-            "CPU% RAM DISK",
-            "FEEDBACK",
-        ],
-        width,
-        true,
-        HEADER,
-        MUTED,
-        MUTED,
-        None,
-        [MUTED; 2],
-    )];
-    let rows = &snap.rows;
-    if rows.is_empty() {
-        lines.push(fit_line(vec![s("No sessions recorded.", MUTED)], width));
-        return (lines, false);
-    }
-    let selected = cursor.min(rows.len() - 1);
-    let target = &rows[selected];
-    let feedback = |tenant: &str| {
-        if !matches!(page, SessionPage::Accounts) {
-            return None;
-        }
-        accounts::feedback(snap, tenant)
-    };
-    let selected_feedback = if focused && height >= 2 && matches!(page, SessionPage::Accounts) {
-        feedback(&target.tenant)
-    } else {
-        None
-    };
-    // Selecting a row reveals a full-width preview, also available on narrow screens.
-    let detail = (focused && matches!(page, SessionPage::Activity) && height >= 2)
-        .then(|| {
-            target
-                .usage
-                .and_then(|i| snap.session_usage[i].last_error.as_ref())
-        })
-        .flatten();
-    let height =
-        height.saturating_sub(usize::from(detail.is_some() || selected_feedback.is_some()));
-    let first = (selected + 1).saturating_sub(height);
-    let allocation = if columns.0[13] > 0 {
-        cost::allocation(snap, host)
-    } else {
-        None
-    };
+    let table = Table::new(snap, width, height, view);
+    let mut lines = vec![table.heading()];
     let mut animated = false;
-    for (idx, row) in rows.iter().enumerate().skip(first).take(height) {
-        animated |= columns.0[0] != 0 && row.animated();
+    for key in table.rows(host) {
+        animated |= key.animated;
+        lines.push(table.row(key));
+    }
+    lines.extend(table.detail);
+    (lines, animated)
+}
+
+/// Layout is cheap to recompute on each cursor move. Only format a row when
+/// its painted cells aren't already available in the viewport.
+struct Table<'a> {
+    snap: &'a Snapshot,
+    columns: Columns,
+    width: usize,
+    page: SessionPage,
+    now: u64,
+    selected: Option<usize>,
+    visible: std::ops::Range<usize>,
+    detail: Option<Line<'static>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct RowKey {
+    index: usize,
+    selected: bool,
+    animated: bool,
+    hourly: Option<f64>,
+}
+
+impl<'a> Table<'a> {
+    fn new(snap: &'a Snapshot, width: usize, height: usize, view: TableView) -> Self {
+        let TableView {
+            page,
+            cursor,
+            focused,
+            now,
+        } = view;
+        let columns = match page {
+            SessionPage::Activity => Columns::new(width),
+            SessionPage::Accounts => Columns::accounts(width),
+            SessionPage::Environments => Columns::environments(width),
+        };
+        let rows = &snap.rows;
+        let selected = cursor.min(rows.len().saturating_sub(1));
+        // A selection preview takes one row away from the scrolling body.
+        let detail = if rows.is_empty() {
+            Some(fit_line(vec![s("No sessions recorded.", MUTED)], width))
+        } else if focused && height >= 2 {
+            let target = &rows[selected];
+            match page {
+                SessionPage::Activity => target
+                    .usage
+                    .and_then(|i| snap.session_usage[i].last_error.as_ref())
+                    .map(|e| errors::detail(e, now, width)),
+                SessionPage::Accounts => accounts::feedback(snap, &target.tenant).map(|value| {
+                    Line::from(s(clip_str(&format!("Feedback: {value}"), width), INK))
+                }),
+                SessionPage::Environments => None,
+            }
+        } else {
+            None
+        };
+        let height = height.saturating_sub(usize::from(detail.is_some()));
+        let first = (selected + 1).saturating_sub(height);
+        Self {
+            snap,
+            columns,
+            width,
+            page,
+            now,
+            selected: focused.then_some(selected),
+            visible: first..(first + height).min(rows.len()),
+            detail,
+        }
+    }
+
+    fn heading(&self) -> Line<'static> {
+        let (columns, width) = (&self.columns, self.width);
+        let label = |index: usize, full: &'static str, short: &'static str| {
+            if columns.0[index] >= full.width() {
+                full
+            } else {
+                short
+            }
+        };
+        columns.row(
+            "AGE",
+            [
+                label(0, "SESSION STATUS", "STATUS"),
+                label(1, "TENANT EMAIL", "EMAIL"),
+                "RUNTIME/CLIENT",
+                "TOKENS",
+                label(4, "API EST $", "API EST"),
+                if columns.0[5] < 17 {
+                    "MODEL\u{1f}PROV"
+                } else {
+                    "MODEL\u{1f}PROVIDER"
+                },
+                label(6, "LAST PROMPT", "PROMPT"),
+                label(7, "PLAN TITLE", "PLAN"),
+                label(8, "LOCAL OS", "OS"),
+                "DIR / REPO",
+                "HOURS LEFT/TOTAL",
+                "SUBSCRIPTION",
+                "EXEC ENV",
+                "EC2 EST $/H",
+                "LAST ERROR",
+                "RUNTIME",
+                "BUILD",
+                "MAIN",
+                "AUTO",
+                "CPU% RAM DISK",
+                "FEEDBACK",
+            ],
+            width,
+            true,
+            RowColors::HEADER,
+            None,
+        )
+    }
+
+    fn rows(&self, host: Option<&AwsHostStatus>) -> impl Iterator<Item = RowKey> {
+        let allocation = if self.columns.0[13] > 0 {
+            cost::allocation(self.snap, host)
+        } else {
+            None
+        };
+        self.visible.clone().map(move |index| {
+            let row = &self.snap.rows[index];
+            RowKey {
+                index,
+                selected: self.selected == Some(index),
+                // At width one fit_line replaces the whole row with an ellipsis.
+                animated: self.width > 1 && self.columns.0[0] != 0 && row.animated(),
+                // Key the effective value, including host identity/state and rate overrides.
+                hourly: allocation.as_ref().map(|rate| rate(&row.tenant)),
+            }
+        })
+    }
+
+    fn row(&self, key: RowKey) -> Line<'static> {
+        let (snap, columns, now, width) = (self.snap, &self.columns, self.now, self.width);
+        let row = &snap.rows[key.index];
         let (tenant, session) = (row.tenant.as_str(), row.session.as_str());
-        let (label, color) = row.status(snap, now, width);
+        let (label, color) = row.status(snap, now, columns.0[0]);
         // Gateway-proven onboarding session (tenant had never completed a turn).
         // Marked on the email so the status column keeps its full width.
         let email = if row.background && columns.0[0] == 0 {
@@ -940,10 +954,7 @@ pub(super) fn render_session_rows(
             let baseline = usage
                 .and_then(|u| u.stable_version_at_use.as_deref())
                 .or(snap.baseline.as_deref());
-            (
-                version_pair(runtime, client, columns.0[2]),
-                [freshness(runtime, baseline), freshness(client, baseline)],
-            )
+            versions::pair(runtime, client, baseline, columns.0[2])
         } else {
             (String::new(), [MUTED; 2])
         };
@@ -958,9 +969,7 @@ pub(super) fn render_session_rows(
             Some((None, Some(total))) => format!("-/{}", quota_hours(total)),
             _ => "-".into(),
         };
-        let hardware = allocation
-            .as_ref()
-            .map(|rate| format!("${:.5}", rate(tenant)));
+        let hardware = key.hourly.map(|rate| format!("${rate:.5}"));
         let resources = if columns.0[19] > 0 {
             session_resources(snap, tenant, session)
         } else {
@@ -976,11 +985,16 @@ pub(super) fn render_session_rows(
             (name, None) => name.unwrap_or("-").to_owned(),
             (None, Some(_)) => "-".to_owned(),
         };
-        let error_cell = usage
+        let error = usage
             .filter(|_| columns.0[14] > 0)
-            .and_then(|u| u.last_error.as_ref())
-            .map(|e| format!("{} ago {}", error_age(now, e.at_unix_s), e.message));
-        let mut line = columns.row(
+            .and_then(|u| u.last_error.as_ref());
+        let error_cell = error.map(|e| errors::cell(e, now, columns.0[14]));
+        let feedback = if self.page == SessionPage::Accounts {
+            accounts::feedback(snap, tenant)
+        } else {
+            None
+        };
+        let line = columns.row(
             &account_age(now, entitlement.and_then(|e| e.account_created_at_unix_s)),
             [
                 &label,
@@ -1011,53 +1025,37 @@ pub(super) fn render_session_rows(
                 client_flag(client.filter(|_| columns.0[17] > 0), "main"),
                 client_flag(client.filter(|_| columns.0[18] > 0), "au"),
                 &resources,
-                feedback(tenant).as_deref().unwrap_or("-"),
+                feedback.as_deref().unwrap_or("-"),
             ],
             width,
             false,
-            color,
-            provider.map_or(MUTED, provider_color),
-            entitlement
-                .and_then(|e| {
-                    let (left, total) = (e.remaining_seconds?, e.limit_seconds?);
-                    if total == 0 {
-                        return Some(if left == 0 { BAD } else { MUTED });
-                    }
-                    Some(health_color(
-                        (100 * u128::from(left.min(total))).div_ceil(u128::from(total)) as u8,
-                    ))
-                })
-                .unwrap_or(MUTED),
+            RowColors {
+                status: color,
+                error: error.map_or(MUTED, errors::color),
+                route: provider.map_or(MUTED, provider_color),
+                versions: version_colors,
+                hours: entitlement
+                    .and_then(|e| {
+                        let (left, total) = (e.remaining_seconds?, e.limit_seconds?);
+                        if total == 0 {
+                            return Some(if left == 0 { BAD } else { MUTED });
+                        }
+                        Some(health_color(
+                            (100 * u128::from(left.min(total))).div_ceil(u128::from(total)) as u8,
+                        ))
+                    })
+                    .unwrap_or(MUTED),
+            },
             usage
                 .filter(|_| !row.background)
                 .and_then(|u| u.prompt_count),
-            version_colors,
         );
-        if focused && idx == selected {
-            line = line.style(Style::default().bg(SELECTION));
+        if key.selected {
+            line.style(Style::default().bg(SELECTION))
+        } else {
+            line
         }
-        lines.push(line);
     }
-    if let Some(value) = selected_feedback {
-        lines.push(Line::from(s(
-            clip_str(&format!("Feedback: {value}"), width),
-            INK,
-        )));
-    }
-    if let Some(e) = detail {
-        lines.push(Line::from(s(
-            clip_str(
-                &format!(
-                    "Last error ({} ago): {}",
-                    error_age(now, e.at_unix_s),
-                    e.message
-                ),
-                width,
-            ),
-            BAD,
-        )));
-    }
-    (lines, animated)
 }
 
 /// Executor CPU share of the host over the last window, peak heap of the
@@ -1116,7 +1114,7 @@ fn resource_color(value: &str) -> ratatui::style::Color {
     }
 }
 
-fn error_age(now: u64, at: u64) -> String {
+pub(super) fn short_age(now: u64, at: u64) -> String {
     let seconds = now.saturating_sub(at);
     match seconds {
         0..60 => format!("{seconds}s"),

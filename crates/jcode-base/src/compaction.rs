@@ -196,8 +196,10 @@ impl CompactionManager {
             active_provider: None,
             token_history: VecDeque::with_capacity(TOKEN_HISTORY_WINDOW + 1),
             turns_since_last_compact: 0,
-            embedding_history: VecDeque::with_capacity(EMBEDDING_HISTORY_WINDOW + 1),
-            semantic_embed_cache: HashMap::with_capacity(SEMANTIC_EMBED_CACHE_CAPACITY),
+            // Multiple registries can exist per agent. Only semantic
+            // compaction needs these buffers, and many never see a message.
+            embedding_history: VecDeque::new(),
+            semantic_embed_cache: HashMap::new(),
             semantic_embed_cache_counter: 0,
         }
     }
@@ -887,6 +889,12 @@ impl CompactionManager {
     /// Store provider-reported input token usage for compaction decisions.
     pub fn update_observed_input_tokens(&mut self, tokens: u64) {
         self.observed_input_tokens = Some(tokens);
+    }
+
+    /// The active transcript no longer has a provider measurement. Keep the
+    /// estimator and its calibration, but do not use the old prompt as a floor.
+    pub fn clear_observed_input_tokens(&mut self) {
+        self.observed_input_tokens = None;
     }
 
     /// Best-effort current token count using the caller's messages.
