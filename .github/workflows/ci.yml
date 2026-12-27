@@ -158,9 +158,9 @@ jobs:
         continue-on-error: ${{ github.repository != '1jehuang/jcode' }}
         shell: bash
         run: |
-          cargo test -p jcode-desktop2 \
+          cargo test --locked -p jcode-desktop2 \
             profile::tests::the_sweep_covers_every_state -- --exact --test-threads=1
-          cargo test -p jcode-desktop2 \
+          cargo test --locked -p jcode-desktop2 \
             profile::tests::no_state_redoes_layout_on_an_unchanged_frame -- --exact --test-threads=1
 
       # These assertions intentionally measure wall-clock ratios and absolute
@@ -171,9 +171,9 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
-          cargo test -p jcode-desktop2 \
+          cargo test --locked -p jcode-desktop2 \
             profile::tests::the_state_space_reaches_the_slow_end -- --exact --test-threads=1
-          cargo test -p jcode-desktop2 \
+          cargo test --locked -p jcode-desktop2 \
             profile::tests::every_state_builds_a_frame_within_budget -- --exact --test-threads=1
 
       - name: Enforce no unused dependencies
@@ -865,7 +865,7 @@ jobs:
           sudo apt-get install -y -qq clang lld llvm ninja-build
 
       - name: Install cargo-xwin
-        run: cargo install --git https://github.com/rust-cross/cargo-xwin cargo-xwin
+        run: cargo install --locked --git https://github.com/rust-cross/cargo-xwin cargo-xwin
 
       - name: Check Windows x64 target
         run: cargo xwin check --locked --target x86_64-pc-windows-msvc
